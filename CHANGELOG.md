@@ -12,6 +12,60 @@
 
 ---
 
+## v0.7.29（2026-12-18）— 修复复制跟随后「定时任务全关闭」「任务与会话落到工程外」
+
+v0.7.27 复制引擎在真实 5.13.2 库上暴露三处缺陷（切到 f0b13e51 后 8 条任务全 PAUSED、任务 `space_id=NULL`、后台会话仍指源账号任务 id）：
+
+**1. 任务副本全 PAUSED（根因：选源行取到旧重复行）**
+- 源侧同名任务存在多条历史行，旧实现 `SELECT id … LIMIT 1` 取到 PAUSED 旧行，副本 `status`/`next_run_at` 原样拷贝 → 客户端调度器不排期，界面「关闭」。
+- 现在按 `ACTIVE` > 有 `next_run_at` > 最近更新选源行（排除副本行）；目标已存在的副本按源状态「只升不降」同步（ACTIVE + 补 `next_run_at`）；源 ACTIVE 但 `next_run_at` 为空时置当前时间。
+
+**2. 任务不在工程内（根因：`space_id` 未回填 + 一次性回填门控已过）**
+- 复制后按 `cwds[0]` 回填目标账号自己的同路径工程 `space_id`；客户端 `migration_meta['automation_space_backfilled_v1:<uid>']` 已=1 不会重跑。
+
+**3. 任务/会话在工程外面（根因：副本工程缺 `space_folders`、会话指向别人工程、会话标签未重写）**
+- 分组复用改为「同名 + 同路径」精确匹配，复制/补全 `space_folders` 与 `space_library_folders`；
+- 复制尾部把目标账号名下指向非本人工程的会话归位到自己的同路径工程（`adopt_foreign_spaces`），`repair_spaces`/`spaces_need_repair` 复制模式下也做该检查；
+- 会话 `session_settings.conversationTags.automationId` / `subRunId` 按 automation old→new 映射（无映射按任务名回退）重写。
+
+**4. UI：被吊销账号不再显示可点「切换」**
+- `revoked`/`expired` 状态显示「需重登」徽标，提示在官方客户端重登后回 Hub 点「备份当前」；避免用户反复点一个按设计必被拒绝的按钮。
+
+变更记录：`reviews/changes/20261218-hub-follow-copy-automation-state-and-space-binding.md`
+
+---
+
+## v0.7.28（2026-12-18）— 修复两处界面数据错误：体验版剩余误显 500、消息下拉被卡片遮挡
+
+**1. 体验版剩余恒显 500（实际已用完）**
+- 根因：余额解析只读 `CapacityRemainPrecise`（pool 总额度族），而体验版（CapacityType=4）整月额度用完后该字段仍报 500；真正的可用余量在 `CycleCapacityRemainPrecise`（=0，`CycleCapacityUsedPrecise`=500）。
+- 修复：`parse_user_resource`（Rust）与 `parseQuota`（JS 回退路径）改为**优先读 `CycleCapacity*` 族**，缺失时再回退 `Capacity*`。对无周期的赠送包两族数值一致，不影响原口径。
+
+**2. 点击消息图标看不到内容、被其它控件遮挡**
+- 根因：`.topbar` 与 `.card` 都用了 `backdrop-filter`，各自形成独立层叠上下文；`.notify-dropdown` 的 `z-index:70` 被封在 topbar 内，DOM 在后的卡片按顺序盖住它。
+- 修复：`.topbar` 加 `position:relative;z-index:30`，让消息/「⋯ 更多」下拉浮到所有卡片之上。
+
+---
+
+## v0.7.27（2026-12-18）— 复制跟随：定时任务随账号走、聊天历史完整复制（源不动、自动去重）
+
+本人明确要求：定时任务按账号走（切到谁谁执行、每号一份），聊天历史随切换且**复制不是转移**。
+
+**核心改动（account_ops 新模块 `follow_copy.rs`）**
+- 切换跟随语义从【搬移】改为【复制】：源账号数据一行不动，目标账号拿到带新 id 的独立副本，两个号互不影响。国内/国际版统一走复制，不再区分。
+- 复制范围：会话行 + **完整正文**（`projects/<enc-cwd>/<sid>.jsonl` 含工具调用、`tool-results/`、`.acp-session.json`、`file-history/`、`artifact-index/`、轻量缓存；正文内旧 session id 全部重写为新 id）+ 分组（新 id + 副本会话 `space_id` 映射）+ 定时任务（新 id、`owner_user_id=目标`、`running` 清零）+ `session_usage` / `automation_runtime_state`。
+- **自动去重**：新增 `hub_copy_map` 记录 `origin_id → 各账号副本 id`；目标已有该 origin 的副本（或本身就是原始 owner）就跳过，A→B→A→B 来回切换不滚雪球。
+- 定时任务每账号一份、owner 归自己 → 切到哪个账号就执行哪个账号的任务，其他号任务不执行。
+
+**配套修复（关键）**
+- `repair_spaces()` 在复制模式下（存在 `hub_copy_map`）跳过「全库 spaces/automations 归属对齐」与「跨账号同名分组合并」——那正是旧版「任务全归当前号、每号任务不一样」的根因；`spaces_need_repair` 启动 watcher 同步 gate，避免 Hub 启动时把副本归属强行改写。
+- 手动「复制会话」按钮改用同一引擎（会话→历史与任务完整复制，带去重），文案/UI/README 同步更新。
+- 切换前整库备份（`.follow-backup.<ts>`），失败不破坏原库；写库失败仅告警不中止切换。
+
+**验证**：新增 `tests/follow_copy.rs` 5 项（源不动/独立副本、任务 owner 与 running 清零、正文 id 重写、幂等往返去重、分组映射与同 uid noop）；`cargo test -p account_ops` 全绿；`cargo check` 全工作区通过。
+
+---
+
 ## v0.7.26（2026-12-17）— 🚧 Windows 5.13+ 切换「假成功、客户端无反应」：GUI 进程缺 `$HOME` + 进程名不匹配
 
 Windows 10/11 上 5.13.1 + 0.7.25 实测：点切换后 Hub 报成功，但 WorkBuddy 不退出、不重启，

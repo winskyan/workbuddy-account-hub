@@ -359,9 +359,10 @@ function parseQuota(body) {
   const accs = data.Accounts;
   const pkgs = accs.map(a => ({
     name: a.PackageName, resource_id: a.ResourceId, trial: isTrial(a),
-    remain: num2(a.CapacityRemainPrecise ?? a.CapacityRemain),
-    used: num2(a.CapacityUsedPrecise ?? a.CapacityUsed),
-    size: num2(a.CapacitySizePrecise ?? a.CapacitySize),
+    // 2026-12-18：优先读周期字段（CycleCapacity*），体验版整月用完后 CapacityRemain 仍报 500。
+    remain: num2(a.CycleCapacityRemainPrecise ?? a.CycleCapacityRemain ?? a.CapacityRemainPrecise ?? a.CapacityRemain),
+    used: num2(a.CycleCapacityUsedPrecise ?? a.CycleCapacityUsed ?? a.CapacityUsedPrecise ?? a.CapacityUsed),
+    size: num2(a.CycleCapacitySizePrecise ?? a.CycleCapacitySize ?? a.CapacitySizePrecise ?? a.CapacitySize),
     cycle_end: a.CycleEndTime, deduction_end: a.DeductionEndTime,
   }));
   const gift = pkgs.filter(p => !p.trial);
@@ -693,11 +694,17 @@ function showAccountList(accs, cur) {
     const isCur = k === cur;
     const snapped = a.has_snapshot;
     const isSwitching = switchingUid === k;
-    const badge = isCur
-      ? '<span class="cur">当前</span>'
-      : (snapped
-        ? `<button class="mini" ${isSwitching ? 'disabled style="opacity:.5;cursor:default;"' : ''} onclick="event.stopPropagation();switchTo('${k}')">${isSwitching ? '切换中…' : '切换'}</button>`
-        : '<span class="mini" style="background:var(--line);color:var(--muted);padding:3px 9px;border-radius:6px;font-size:10.5px;" title="该账号尚未在 WorkBuddy 中登录保存过登录态，无法直接切换">未登录</span>');
+    const badge = (() => {
+      if (isCur) return '<span class="cur">当前</span>';
+      // v0.7.29：被服务端吊销（401）的账号直接标「需重登」，而不是给一个点了必失败的「切换」按钮。
+      // 根因：官方客户端多号互踢会吊销旧 RT，Hub 体检 guard_target 按设计拒绝切换（TARGET_REVOKED）。
+      const stk = (window.__accStates || {})[k];
+      if (snapped && stk && (stk.state === 'revoked' || stk.state === 'expired')) {
+        return '<span class="mini" style="background:var(--red,#d9534f);color:#fff;padding:3px 9px;border-radius:6px;font-size:10.5px;" title="登录态已被服务端吊销（HTTP ' + (stk.http_status || 401) + '）。请在官方 WorkBuddy 客户端退出并用该账号重新登录，再回 Hub 点「备份当前」覆盖快照后即可切换">需重登</span>';
+      }
+      if (!snapped) return '<span class="mini" style="background:var(--line);color:var(--muted);padding:3px 9px;border-radius:6px;font-size:10.5px;" title="该账号尚未在 WorkBuddy 中登录保存过登录态，无法直接切换">未登录</span>';
+      return `<button class="mini" ${isSwitching ? 'disabled style="opacity:.5;cursor:default;"' : ''} onclick="event.stopPropagation();switchTo('${k}')">${isSwitching ? '切换中…' : '切换'}</button>`;
+    })();
     const meta = getMeta(a.uid);
     // 行内只留一个「⋯」，把星标/标签/删除收进浮动菜单：
     // 4 个按钮并排在 262px 侧栏里会把昵称和 UID 全挤成省略号（见 v0.6.23 修复）。
@@ -724,6 +731,9 @@ function showAccountList(accs, cur) {
       if (st.failures) dotTitle += `（连续失败 ${st.failures} 次）`;
       if (st.pause_until && st.pause_until > Date.now()) {
         dotTitle += ` · 熔断中 ${Math.ceil((st.pause_until - Date.now()) / 60000)} 分钟`;
+      }
+      if (st.state === 'revoked' || st.state === 'expired') {
+        dotTitle += '。需在官方客户端退出该账号并重新登录一次，再点「备份当前」更新快照';
       }
     } else if (pfState) {
       dotTitle = '登录态：' + (stateLabel[pfState] || pfState);

@@ -22,11 +22,11 @@ function privacy(val, opt) {
   return `<span class="psec"><span class="pre">${escapeHtml(pre)}</span><span class="${midCls}">${escapeHtml(mid)}</span><span class="suf">${escapeHtml(suf)}</span></span>`;
 }
 
-// ===== 切换语义开关（v0.7.0）：会话跟随默认关闭 =====
+// ===== 切换语义开关（v0.7.27）：跟随 = 完整复制（源不动、每账号一份、自动去重）=====
 function renderMigrateBtn() {
   const b = $('ms-btn'); if (!b) return;
   const on = !!toolsCfg().migrateSessions;
-  b.textContent = on ? '会话跟随：开（点击关闭）' : '会话跟随：关（点击开启）';
+  b.textContent = on ? '历史任务跟随：开·复制（点击关闭）' : '历史任务跟随：关（点击开启）';
   b.style.color = on ? 'var(--amber)' : '';
 }
 function toggleMigrateSessions() {
@@ -34,8 +34,8 @@ function toggleMigrateSessions() {
   saveToolsCfg({ migrateSessions: on });
   renderMigrateBtn();
   NotifyCenter.push(on
-    ? '已开启会话跟随：切换时源账号会话将【搬移】给目标账号（切回原账号看不到）。切到国际版账号时自动改为【复制】，源数据不受影响。'
-    : '已关闭会话跟随：切换只换登录态，各账号会话保留在原 uid（官方语义）。', on ? 'err' : 'ok');
+    ? '已开启跟随【复制】：切换时把会话（含完整正文/工具记录）、分组、定时任务复制一份给目标账号；源账号一行不动、两号互不影响，来回切换自动去重。每个账号各一份任务，切到谁谁执行。'
+    : '已关闭跟随：切换只换登录态，各账号会话/任务保留在自己名下（官方语义）。', on ? 'ok' : 'info');
 }
 
 // ===== 分组空间修复（v0.6.33，issue #6）=====

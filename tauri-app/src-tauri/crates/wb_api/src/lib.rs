@@ -2095,9 +2095,14 @@ pub fn parse_user_resource(raw: &Value) -> Value {
         Some(a) => a,
         None => return json!({ "packages": [], "giftRemain": 0.0, "trialRemain": 0.0, "grandRemain": 0.0, "empty": true }),
     };
-    let remain_k = ["CapacityRemainPrecise", "CapacityRemain", "Remain", "SlicePeriodCapacityRemain", "CapacityRemainPrecise2"];
-    let used_k = ["CapacityUsedPrecise", "CapacityUsed", "Used", "SlicePeriodCapacityUsed"];
-    let size_k = ["CapacitySizePrecise", "CapacitySize", "Size", "SlicePeriodCapacitySize"];
+    // 2026-12-18 修复：余额必须先读 CycleCapacity* 家族，再回退 Capacity* 家族。
+    // 体验版（CapacityType=4）把整月周期额度用完后，CapacityRemainPrecise 仍是 500（pool 总额度），
+    // 只有 CycleCapacityRemainPrecise=0 / CycleCapacityUsedPrecise=500 才是真正可用余量；
+    // 旧实现只读 CapacityRemain* 导致「体验版剩余」恒显 500，误报有额度。
+    // 对无周期包（CapacityType=1）两家族数值一致，优先 Cycle 不影响原口径。
+    let remain_k = ["CycleCapacityRemainPrecise", "CycleCapacityRemain", "SlicePeriodCapacityRemain", "CapacityRemainPrecise", "CapacityRemain", "Remain", "CapacityRemainPrecise2"];
+    let used_k = ["CycleCapacityUsedPrecise", "CycleCapacityUsed", "SlicePeriodCapacityUsed", "CapacityUsedPrecise", "CapacityUsed", "Used"];
+    let size_k = ["CycleCapacitySizePrecise", "CycleCapacitySize", "SlicePeriodCapacitySize", "CapacitySizePrecise", "CapacitySize", "Size"];
     let name_k = ["PackageName", "Name", "packageName", "title"];
     let rid_k = ["ResourceId", "resourceId", "resource_id"];
     let code_k = ["PackageCode", "packageCode", "Code", "code"];
