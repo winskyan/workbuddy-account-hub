@@ -12,6 +12,25 @@
 
 ---
 
+## v0.7.27（2026-12-18）— 复制跟随：定时任务随账号走、聊天历史完整复制（源不动、自动去重）
+
+本人明确要求：定时任务按账号走（切到谁谁执行、每号一份），聊天历史随切换且**复制不是转移**。
+
+**核心改动（account_ops 新模块 `follow_copy.rs`）**
+- 切换跟随语义从【搬移】改为【复制】：源账号数据一行不动，目标账号拿到带新 id 的独立副本，两个号互不影响。国内/国际版统一走复制，不再区分。
+- 复制范围：会话行 + **完整正文**（`projects/<enc-cwd>/<sid>.jsonl` 含工具调用、`tool-results/`、`.acp-session.json`、`file-history/`、`artifact-index/`、轻量缓存；正文内旧 session id 全部重写为新 id）+ 分组（新 id + 副本会话 `space_id` 映射）+ 定时任务（新 id、`owner_user_id=目标`、`running` 清零）+ `session_usage` / `automation_runtime_state`。
+- **自动去重**：新增 `hub_copy_map` 记录 `origin_id → 各账号副本 id`；目标已有该 origin 的副本（或本身就是原始 owner）就跳过，A→B→A→B 来回切换不滚雪球。
+- 定时任务每账号一份、owner 归自己 → 切到哪个账号就执行哪个账号的任务，其他号任务不执行。
+
+**配套修复（关键）**
+- `repair_spaces()` 在复制模式下（存在 `hub_copy_map`）跳过「全库 spaces/automations 归属对齐」与「跨账号同名分组合并」——那正是旧版「任务全归当前号、每号任务不一样」的根因；`spaces_need_repair` 启动 watcher 同步 gate，避免 Hub 启动时把副本归属强行改写。
+- 手动「复制会话」按钮改用同一引擎（会话→历史与任务完整复制，带去重），文案/UI/README 同步更新。
+- 切换前整库备份（`.follow-backup.<ts>`），失败不破坏原库；写库失败仅告警不中止切换。
+
+**验证**：新增 `tests/follow_copy.rs` 5 项（源不动/独立副本、任务 owner 与 running 清零、正文 id 重写、幂等往返去重、分组映射与同 uid noop）；`cargo test -p account_ops` 全绿；`cargo check` 全工作区通过。
+
+---
+
 ## v0.7.26（2026-12-17）— 🚧 Windows 5.13+ 切换「假成功、客户端无反应」：GUI 进程缺 `$HOME` + 进程名不匹配
 
 Windows 10/11 上 5.13.1 + 0.7.25 实测：点切换后 Hub 报成功，但 WorkBuddy 不退出、不重启，

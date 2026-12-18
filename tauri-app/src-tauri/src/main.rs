@@ -643,12 +643,13 @@ fn auto_refresh_sweep(days: Option<i64>) -> Value {
     json!({ "ok": true, "refreshed": refreshed, "failed": failed, "skipped": skipped, "results": out })
 }
 
-/// 会话复制（跨账号，源不受影响）：把 from 账号的本地会话**复制**一份给 to 账号。
-/// 与切换时的「搬移」不同——这里生成新 id 的副本，源账号照常可见。
-/// 注意：只处理本地 workbuddy.db；云端会话需客户端自行同步。
+/// 会话/任务复制（跨账号，源不受影响，v0.7.27 全量版）：
+/// 把 from 账号的会话 + 完整正文（含工具调用）+ 分组 + 定时任务**复制**一份给 to 账号，
+/// 生成新 id 的独立副本，源账号一行不动、两个号互不影响；幂等去重，来回切换不滚雪球。
+/// 与切换链路共用同一引擎（copy_account_data），仅触发方式不同（手动按钮 vs 自动切换）。
 #[tauri::command]
 fn copy_sessions(from_key: String, to_key: String) -> Value {
-    match ops::copy_sessions(&from_key, &to_key) {
+    match ops::copy_account_data_by_key(&from_key, &to_key) {
         Ok(v) => v,
         Err(e) => json!({ "ok": false, "error": e }),
     }

@@ -23,6 +23,10 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::Foundation::CloseHandle;
 use rusqlite::{Connection, OpenFlags};
 
+// v0.7.27：跨账号「复制跟随」引擎（会话+正文+分组+任务，源不动、幂等去重）
+mod follow_copy;
+pub use follow_copy::{copy_account_data_auto, copy_account_data_by_key, copy_account_data_in_db};
+
 // 渲染层会话置顶状态存储在 Electron localStorage（leveldb）里，键名形如
 // `wb:conversation-list:expanded-state:u:<uid>`，值 JSON 含 `{"pinned":true,...}`。
 // 切换账号时需把 `u:<旧uid>` 键复制为 `u:<新uid>`（见 migrate_renderer_pin_state）。
@@ -1349,68 +1353,52 @@ pub fn switch_account_full(
         }
     }
 
-    // ===== 会话归属搬迁（用户核心诉求：切账号，会话跟着过去）=====
-    // WorkBuddy 以登录态 token 的 `sub`(=uid) 查询 workbuddy.db 的 sessions.user_id 来显示对话。
-    // 切换登录态后，WorkBuddy 只会显示「目标 uid」名下的会话——源账号的对话就看不见了。
-    // 因此此处主动把源账号在会话库里的全部归属改写为目标 uid，使源账号的对话/自动化
-    // 在目标登录态下直接可见并可持续（用目标账号的额度/积分）。
+    // ===== 会话/任务「复制跟随」（v0.7.27，用户核心诉求）=====
+    // 复制不是转移：源账号的数据一行不动，目标账号拿到一份带新 id 的独立副本，
+    // 两个账号互不影响。复制范围：会话行 + 完整正文（含工具调用）+ 分组 +
+    // 定时任务（每个账号一份、owner 归自己、切到谁谁执行）+ 用量/运行时状态。
+    // 幂等去重：hub_copy_map 记住 origin→各账号副本，来回切换不会越滚越多。
     //
-    // 关键修复：v0.5.0 之前用系统 sqlite3 CLI 执行搬迁，Windows 通常没有 sqlite3.exe 导致
-    // "调用 sqlite3 失败: program not found"。现改用 Rust 内嵌 rusqlite（bundled 特征），
-    // 零外部依赖，Windows/macOS 均可用。
-    //
-    // ⚠️ 语义（用户已确认）：这是「搬」而非「复制」——搬迁后源账号视角下这些对话不再可见
-    // （切回源账号时也看不到）。回滚方式：从 vault/<cid>/history/<ts>/workbuddy.db.bak 还原。
-    let mut migrated_sessions: i64 = 0;
+    // 历史语义（v0.7.26 及以前）：跟随=搬移（UPDATE user_id），源账号看不到对话；
+    // 现按用户明确要求全面改为复制语义，国内/国际版统一，不再区分。
+    let mut migrated_sessions: i64 = 0;   // 沿用变量名以最小化下游改动（现表示「复制」数）
     let mut migrated_autos: i64 = 0;
-    // 国际版走「复制」语义时的统计（见 copy_sessions_to_user_id）
     let mut copied_files: i64 = 0;
     let mut is_copy_mode = false;
+    let mut copy_stat: Option<Value> = None;
     // pin_warn 提前声明：既承载会话置顶迁移告警，也承载会话归属迁移失败告警（见下）
     let mut pin_warn: Option<String> = None;
     if !migrate_sessions {
-        // v0.7.0 默认路径：不动会话库。各账号会话留在原 uid，切回去还能看到。
-        // （登录态已换，客户端按目标 uid 查 sessions——看不到源账号会话是**预期行为**，
-        //  与官方客户端原生切换一致。）
+        // 跟随关闭：官方语义，只换登录态，不动会话库。
     } else if let Some(cid) = &cur_uid {
         if *cid != target_uid {
-            // v0.7.15：切到**国际版**时改用「复制」语义。
-            // 国内/国际是两套互不通用的网关，用户常需「带历史去国际版，之后再切回国内」；
-            // 搬移会让源账号永久看不到这些对话，复制则给目标插新 id 副本，源行一行不动。
-            let to_intl = account_region(vault, key) == "intl";
-            if to_intl {
-                match copy_sessions_to_user_id(cid, &target_uid) {
-                    Ok((sc, sf)) => {
-                        migrated_sessions = sc;
-                        copied_files = sf;
-                        is_copy_mode = true;
-                    }
-                    Err(e) => {
-                        // 同搬迁：失败不中止切换，只告警（登录态已换，可稍后重试）
-                        pin_warn = Some(format!("会话复制失败（登录态已切换，但会话未复制，可稍后重试）: {e}"));
-                    }
+            is_copy_mode = true;
+            match copy_account_data_auto(cid, &target_uid) {
+                Ok(v) => {
+                    migrated_sessions = v.get("sessions").and_then(|x| x.as_i64()).unwrap_or(0);
+                    migrated_autos = v.get("automations").and_then(|x| x.as_i64()).unwrap_or(0);
+                    copied_files = v.get("bodies").and_then(|x| x.as_i64()).unwrap_or(0);
+                    copy_stat = Some(v);
                 }
-            } else {
-            match migrate_sessions_user_id(cid, &target_uid) {
-                Ok((s, a)) => { migrated_sessions = s; migrated_autos = a; }
                 Err(e) => {
-                    // ⚠️ 改为告警而非中止：会话迁移失败不应让整次切换卡死
-                    // （否则 WB 已被杀、不重启、登录态已切走，用户进退两难）。
-                    // 登录态已切换，WB 随后由 Rust 直接重启；会话可稍后手动重试迁移。
-                    pin_warn = Some(format!("会话迁移失败（登录态已切换，但会话未搬迁，可稍后重试）: {e}"));
+                    // 失败不中止切换（登录态已换、WB 已退出，卡死会进退两难），仅告警可稍后重试
+                    pin_warn = Some(format!("会话/任务复制失败（登录态已切换，可稍后重试）: {e}"));
                 }
-            }
             }
         }
     }
 
     // ===== 分组空间归属修复（issue #6）=====
-    // 官方 5.11.2 切换时只把 sessions.user_id 归并到当前账号，spaces 不跟随 →
-    // 输入框「选择分组」下拉按 user_id 过滤后恒为空。这里在切换后顺手对齐
-    // （旧客户端没有 spaces 表则自动跳过）。失败不阻断切换。
-    let spaces_fix = match workbuddy_db_path() {
-        Some(db) => repair_spaces(&db, &target_uid).unwrap_or_else(|e| json!({ "ok": false, "error": e })),
-        None => json!({ "ok": true, "skipped": true, "reason": "未找到 workbuddy.db" }),
+    // ⚠️ v0.7.27：复制模式下**跳过** repair_spaces 的「全局归属对齐」——它会把
+    // 源账号的任务/分组 owner 强行改成当前账号，正是「任务不跟随、每号一份」被破坏的根因。
+    // 复制模式里分组已由 copy_account_data 带新 id 复制给目标，无需全局对齐。
+    let spaces_fix = if is_copy_mode {
+        json!({ "ok": true, "skipped": true, "reason": "复制跟随模式：分组与任务已按账号各自复制，跳过全局归属对齐" })
+    } else {
+        match workbuddy_db_path() {
+            Some(db) => repair_spaces(&db, &target_uid).unwrap_or_else(|e| json!({ "ok": false, "error": e })),
+            None => json!({ "ok": true, "skipped": true, "reason": "未找到 workbuddy.db" }),
+        }
     };
 
     // 会话置顶（Pinned）状态迁移：把渲染层 localStorage 里 `u:<旧uid>` 键复制为 `u:<新uid>`。
@@ -1452,12 +1440,14 @@ pub fn switch_account_full(
         aggregate_id: String::new(),
         message: {
             let session_note = if is_copy_mode {
+                let skipped_s = copy_stat.as_ref().and_then(|v| v.get("skipped_sessions")).and_then(|x| x.as_i64()).unwrap_or(0);
+                let spaces = copy_stat.as_ref().and_then(|v| v.get("spaces")).and_then(|x| x.as_i64()).unwrap_or(0);
                 format!(
-                    "已复制会话 {} 条给该账号（【复制】语义：源账号数据一行未动，切回后仍可见；正文缓存 {} 个）",
-                    migrated_sessions, copied_files
+                    "已复制会话 {} 条（跳过已存在 {} 条）、分组 {} 个、定时任务 {} 条给该账号；正文/工具记录 {} 个文件。 【复制】语义：源账号数据一行未动，切回后仍可见；每个账号各一份任务，切到谁谁执行",
+                    migrated_sessions, skipped_s, spaces, migrated_autos, copied_files
                 )
             } else if migrate_sessions {
-                format!("搬迁会话 {} 条、自动化 {} 条（【搬移】语义，切回原账号时这些会话不再显示；可在设置关闭会话跟随）", migrated_sessions, migrated_autos)
+                "会话跟随未完成".to_string()
             } else {
                 "会话保留在各自账号名下（官方语义；如需会话跟随可在设置开启）".to_string()
             };
@@ -2151,6 +2141,15 @@ fn spaces_need_repair(db: &Path, uid: &str) -> Result<bool, String> {
         .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='spaces'", [], |r| r.get(0))
         .unwrap_or(0);
     if has == 0 { return Ok(false); }
+    // v0.7.27：复制跟随启用后，每个账号各留一份自己的分组/automation，
+    // 归属不一致是**预期状态**，不再触发「全归当前号」的静默修复。
+    let copy_mode: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='hub_copy_map'",
+            [], |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if copy_mode > 0 { return Ok(false); }
     let mismatched: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM spaces WHERE deleted_at = -1 AND user_id != ?1",
@@ -2186,26 +2185,44 @@ pub fn repair_spaces(db: &Path, uid: &str) -> Result<Value, String> {
         return Ok(json!({ "ok": true, "skipped": true, "reason": "当前客户端版本没有 spaces 表（5.11.2 之前无分组空间功能）" }));
     }
 
-    // 1) 归属对齐
-    let aligned = conn
-        .execute("UPDATE spaces SET user_id = ?1 WHERE deleted_at = -1 AND user_id != ?1", [uid])
-        .map_err(|e| format!("对齐 spaces.user_id 失败: {e}"))?;
+    // v0.7.27：复制跟随启用后（hub_copy_map 存在），每个账号各留一份自己的
+    // 分组与任务，绝不能在这里把全库 owner/user_id 强行改成当前账号——那会
+    // 毁掉「切到谁谁执行、两个号互不影响」。仅当未启用复制跟随（无 hub_copy_map）
+    // 时，才保留旧的「全归当前号」宽语义修复（issue #6 / 任务归属反馈）。
+    let copy_mode = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='hub_copy_map'",
+            [], |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) > 0;
 
-    // 1.5) 定时任务归属对齐（用户反馈「切换后对话过去了，账号/任务没过去」）
-    //
-    // migrate_sessions_user_id() 只迁 from_uid 名下的 automations —— 历史残留
-    //（如已被吊销、此后再没当过切换源的账号）的任务会永远挂在旧 uid 下。
-    // 与 spaces 的宽语义保持一致：本机就是「一人多号、一次激活一个」，任务全归当前号。
-    // 客户端旧版本无此表则忽略。
-    let auto_aligned = conn
-        .execute("UPDATE automations SET owner_user_id = ?1 WHERE owner_user_id != ?1", [uid])
-        .unwrap_or(0);
+    // 1) 归属对齐（复制模式下跳过）
+    let aligned = if copy_mode {
+        0usize
+    } else {
+        conn.execute("UPDATE spaces SET user_id = ?1 WHERE deleted_at = -1 AND user_id != ?1", [uid])
+            .map_err(|e| format!("对齐 spaces.user_id 失败: {e}"))?
+    };
 
-    // 2) 同名去重（优先保留当前账号名下的，其次保留最新创建的）
+    // 1.5) 定时任务归属对齐（同样在复制模式下跳过）
+    let auto_aligned = if copy_mode {
+        0usize
+    } else {
+        conn.execute("UPDATE automations SET owner_user_id = ?1 WHERE owner_user_id != ?1", [uid])
+            .unwrap_or(0)
+    };
+
+    // 2) 同名去重。复制模式下只看当前账号自己的分组——各账号同名副本必须各自保留，
+    // 跨账号合并会毁掉「两个号各留一份、互不影响」。非复制模式沿用旧的全局去重。
     let mut rows: Vec<(String, String)> = Vec::new();
     {
+        let sql = if copy_mode {
+            "SELECT id, name FROM spaces WHERE deleted_at = -1 AND user_id = ?1 ORDER BY rowid DESC"
+        } else {
+            "SELECT id, name FROM spaces WHERE deleted_at = -1 ORDER BY (user_id = ?1) DESC, rowid DESC"
+        };
         let mut stmt = conn
-            .prepare("SELECT id, name FROM spaces WHERE deleted_at = -1 ORDER BY (user_id = ?1) DESC, rowid DESC")
+            .prepare(sql)
             .map_err(|e| format!("读取 spaces 失败: {e}"))?;
         let it = stmt
             .query_map([uid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))

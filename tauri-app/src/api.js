@@ -379,9 +379,9 @@ async function claimGrowthTask(taskId) {
 
 // ===== 高级工具面板（v0.6.29：webhook / 自动续期 / 会话复制 / OpenAI 网关）=====
 const TOOLS_KEY = 'acc_hub_tools_v1';
-// migrateSessions 默认 true（v0.7.1 应用户要求回归旧默认：切换时会话跟随搬移）。
-// 注意这是有意选择——官方语义更安全（v0.7.0 评注），但该用户的多账号用法
-// 就建立在"切到 B 账号用 A 的对话"上，关闭等于砍核心用法。
+// migrateSessions 默认 true（v0.7.27：语义已从「搬移」改为「复制跟随」）。
+// 切换时把会话/正文/分组/定时任务复制一份给目标账号，源账号一行不动、两号互不影响；
+// 每个账号各留一份相同任务，切到谁谁执行。该用户的多账号用法就建立在此之上。
 function toolsCfg() {
   try {
     const c = JSON.parse(localStorage.getItem(TOOLS_KEY)) || {};
@@ -477,11 +477,15 @@ async function doCopySessions() {
   const from = ($('cp-from') || {}).value, to = ($('cp-to') || {}).value;
   if (!from || !to) { toast('请选择源账号与目标账号'); return; }
   if (from === to) { toast('源与目标不能相同'); return; }
-  const ok = await confirmModal('会为每个会话生成一个带「（副本）」标记的新会话，归到目标账号名下。\n源账号的会话不受影响。复制前会自动备份 workbuddy.db。', '确认复制会话？', '复制');
+  const ok = await confirmModal('会把源账号的会话（含完整正文与工具调用记录）、分组、定时任务复制一份到目标账号名下（新 id，源账号不受影响）。\n重复复制会自动去重。复制前会自动备份 workbuddy.db。', '确认复制历史与任务？', '复制');
   if (!ok) return;
   const r = await invoke('copy_sessions', { fromKey: from, toKey: to }).catch(e => ({ ok: false, error: String(e) }));
-  if ($('cp-state')) $('cp-state').textContent = r && r.ok ? `✓ 已复制 ${r.copied} 条` : ('✗ ' + ((r && r.error) || '失败'));
-  toast(r && r.ok ? `已复制 ${r.copied} 条会话` : ('复制失败: ' + ((r && r.error) || '')), r && r.ok ? 'ok' : 'err');
+  if ($('cp-state')) $('cp-state').textContent = r && r.ok
+    ? `✓ 会话 ${r.sessions} · 正文 ${r.bodies} · 分组 ${r.spaces} · 任务 ${r.automations}（跳过 ${r.skipped_sessions}）`
+    : ('✗ ' + ((r && r.error) || '失败'));
+  toast(r && r.ok
+    ? `已复制 会话 ${r.sessions} / 正文 ${r.bodies} / 任务 ${r.automations}`
+    : ('复制失败: ' + ((r && r.error) || '')), r && r.ok ? 'ok' : 'err');
 }
 
 async function toggleGateway() {
