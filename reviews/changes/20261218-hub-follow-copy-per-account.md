@@ -43,6 +43,6 @@
 - 关闭功能：工具 → 切换语义 → 关闭跟随（`migrateSessions=false`），切换只换登录态，不动数据（但已产生的副本需手动清理或从备份还原）。
 
 ## 7. 关联提交
-- 子仓库提交号：待填（push 后补）。
+- 子仓库提交号：`a55b282`（feat(follow): per-account copy semantics for history and automations），已 push 到 origin/main。
 - 变更记录：本文件 + CHANGELOG v0.7.27 条目。
 - 测试：`tauri-app/src-tauri/crates/account_ops/tests/follow_copy.rs`。
