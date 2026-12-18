@@ -359,9 +359,10 @@ function parseQuota(body) {
   const accs = data.Accounts;
   const pkgs = accs.map(a => ({
     name: a.PackageName, resource_id: a.ResourceId, trial: isTrial(a),
-    remain: num2(a.CapacityRemainPrecise ?? a.CapacityRemain),
-    used: num2(a.CapacityUsedPrecise ?? a.CapacityUsed),
-    size: num2(a.CapacitySizePrecise ?? a.CapacitySize),
+    // 2026-12-18：优先读周期字段（CycleCapacity*），体验版整月用完后 CapacityRemain 仍报 500。
+    remain: num2(a.CycleCapacityRemainPrecise ?? a.CycleCapacityRemain ?? a.CapacityRemainPrecise ?? a.CapacityRemain),
+    used: num2(a.CycleCapacityUsedPrecise ?? a.CycleCapacityUsed ?? a.CapacityUsedPrecise ?? a.CapacityUsed),
+    size: num2(a.CycleCapacitySizePrecise ?? a.CycleCapacitySize ?? a.CapacitySizePrecise ?? a.CapacitySize),
     cycle_end: a.CycleEndTime, deduction_end: a.DeductionEndTime,
   }));
   const gift = pkgs.filter(p => !p.trial);

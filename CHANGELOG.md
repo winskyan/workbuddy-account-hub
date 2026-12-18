@@ -12,6 +12,18 @@
 
 ---
 
+## v0.7.28（2026-12-18）— 修复两处界面数据错误：体验版剩余误显 500、消息下拉被卡片遮挡
+
+**1. 体验版剩余恒显 500（实际已用完）**
+- 根因：余额解析只读 `CapacityRemainPrecise`（pool 总额度族），而体验版（CapacityType=4）整月额度用完后该字段仍报 500；真正的可用余量在 `CycleCapacityRemainPrecise`（=0，`CycleCapacityUsedPrecise`=500）。
+- 修复：`parse_user_resource`（Rust）与 `parseQuota`（JS 回退路径）改为**优先读 `CycleCapacity*` 族**，缺失时再回退 `Capacity*`。对无周期的赠送包两族数值一致，不影响原口径。
+
+**2. 点击消息图标看不到内容、被其它控件遮挡**
+- 根因：`.topbar` 与 `.card` 都用了 `backdrop-filter`，各自形成独立层叠上下文；`.notify-dropdown` 的 `z-index:70` 被封在 topbar 内，DOM 在后的卡片按顺序盖住它。
+- 修复：`.topbar` 加 `position:relative;z-index:30`，让消息/「⋯ 更多」下拉浮到所有卡片之上。
+
+---
+
 ## v0.7.27（2026-12-18）— 复制跟随：定时任务随账号走、聊天历史完整复制（源不动、自动去重）
 
 本人明确要求：定时任务按账号走（切到谁谁执行、每号一份），聊天历史随切换且**复制不是转移**。
