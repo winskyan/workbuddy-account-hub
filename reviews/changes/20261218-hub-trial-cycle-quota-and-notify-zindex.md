@@ -49,5 +49,5 @@
 
 ## 7. 关联提交
 
-- 子仓库提交号：待回填（本次提交）。
+- 子仓库提交号：`7dfd666`（fix(ui): read CycleCapacity quota for trial packages and raise topbar above cards）。
 - 关联文档：`CHANGELOG.md` v0.7.28 条目、本文件。
