@@ -1764,8 +1764,13 @@ fn current_data_fingerprint() -> String {
     if let Some(db) = workbuddy_db_path() {
         parts.push(file_stamp(&db));
         let wal = PathBuf::from(format!("{}-wal", db.to_string_lossy()));
-        if wal.exists() {
-            parts.push(file_stamp(&wal));
+        // v0.7.30 修正：WorkBuddy 客户端运行期间会周期性刷新 0 字节 db-wal 的 mtime
+        // （不产生真实写入）。若把空 WAL 的 mtime 计入指纹，每 5 分钟都会判成「有变化」，
+        // 把 5 份滚动上限刷满。仅当 WAL 非空（确有未 checkpoint 的写入）才计入。
+        if let Ok(md) = std::fs::metadata(&wal) {
+            if md.len() > 0 {
+                parts.push(file_stamp(&wal));
+            }
         }
     }
     {
