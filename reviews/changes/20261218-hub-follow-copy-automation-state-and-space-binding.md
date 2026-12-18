@@ -78,6 +78,6 @@
 - 本次代码改动均只在复制引擎和 UI 徽标；关闭「会话跟随」（`tools.migrateSessions=false`）则不触发复制引擎。
 
 ## 7. 关联提交
-- 子仓库提交：待填（本次提交后补）。
+- 子仓库提交：`6483b4f`（[FIX] follow-copy: keep automation ACTIVE state, bind space, rewrite session automationId (v0.7.29)）。
 - 关联：`reviews/changes/20261218-hub-follow-copy-per-account.md`（v0.7.27 记录）、CHANGELOG v0.7.29。
 - 测试：`tauri-app/src-tauri/crates/account_ops/tests/follow_copy.rs`。
