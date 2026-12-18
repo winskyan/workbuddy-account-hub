@@ -1386,6 +1386,36 @@ fn backup_all() -> Result<Value, String> {
     Ok(serde_json::to_value(rows).unwrap_or(Value::Null))
 }
 
+/// v0.7.30「备份当前」：立即为当前登录账号生成一份历史备份 + 刷新切换源快照。
+/// 与「保存当前登录态」区分：这里一定会新建一份 history/<ts>/（可回溯的时间点），
+/// 而保存登录态只是确保快照存在并按需刷新。
+#[tauri::command]
+fn backup_current() -> Result<Value, String> {
+    let m = ops::snapshot_current(&ops::vault_dir())?;
+    Ok(serde_json::to_value(m).unwrap_or(Value::Null))
+}
+
+/// v0.7.30：手动触发一次「当前账号定时任务启用」——暂停其他账号任务、目标账号去重并全部启用。
+/// 正常情况下切号时自动执行；此命令供设置页手动纠正（例如历史数据串号后）。
+#[tauri::command]
+fn activate_tasks_now() -> Value {
+    let Some(db) = ops::workbuddy_db_path_pub() else {
+        return json!({ "ok": false, "error": "未找到 workbuddy.db" });
+    };
+    let Some(key) = ops::current_account_key() else {
+        return json!({ "ok": false, "error": "未找到当前登录态" });
+    };
+    // 账号键可能是 uid@eid，任务表的 owner_user_id 是裸 uid
+    let uid = match key.split_once('@') {
+        Some((u, _)) => u.to_string(),
+        None => key,
+    };
+    match ops::activate_account_automations(&db, &uid) {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
 #[tauri::command]
 fn switch_account(uid: String, allow_unverified_write: Option<bool>, migrate_sessions: Option<bool>) -> Result<Value, String> {
     // v0.7.18：必须就地兜住 panic。
@@ -1457,6 +1487,8 @@ pub fn run() {
         eprintln!("WorkBuddy Account Hub 已在运行，本实例退出（单实例锁）");
         std::process::exit(0);
     }
+    // v0.7.30：自动保存登录态 + 自动备份守护放在 main 路径启动，不依赖 setup（WebView 创建失败也照跑）
+    spawn_auto_backup_guard();
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_all,
@@ -1507,6 +1539,8 @@ pub fn run() {
             snapshot_current,
             ensure_snapshot,
             backup_all,
+            backup_current,
+            activate_tasks_now,
             switch_account,
             restart_workbuddy,
             list_backups,
@@ -1525,16 +1559,10 @@ pub fn run() {
             export_conversation_history,
         ])
         .setup(|app| {
+            // 守护线程的事件通道（可选）：setup 完成后才能向前端 emit
+            let _ = AUTO_GUARD_APP.set(app.handle().clone());
             spawn_renew_guard(app.handle().clone());
             // v0.7.7：启动后台瘦身存量备份（一次性，幂等）
-            // v0.7.10：启动即同步当前账号快照——当前登录态是唯一真相，
-            // 快照跟着刷新，否则「切走 → 切回」写回过期 token 必掉登录。
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(4));
-                if ops::sync_current_snapshot(&ops::vault_dir()) {
-                    eprintln!("[snapshot] 已用当前登录态刷新快照");
-                }
-            });
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_secs(8));
                 let (n, saved) = ops::slim_existing_backups(&ops::vault_dir());
@@ -1544,6 +1572,108 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running WorkBuddy Account Hub");
+}
+
+/// v0.7.30：自动保存登录态 + 自动备份守护线程。
+/// - 启动后 4 秒首轮（继承原 v0.7.10 的启动即同步语义，防止冷启动期间换 token 后快照过期）；
+/// - 之后每 5 分钟检查一次：读 vault/tools.json 的 `autoBackup`（缺省 true）与 `autoSaveLogin`（缺省 true）；
+/// - 登录态：live auth 与 snapshot/auth.info 字节不同（或快照不存在）→ 立即刷新快照，
+///   保证「切走 → 切回」永远写回最新 token；并 emit `auto-backup-result` 让前端看到。
+/// - 自动备份：数据指纹（auth + db/wal + local_storage）变化才新建一份历史备份（5 份上限内滚动）。
+/// WebView 最小化/关闭时线程照常运行（与 renew 守护一致，不依赖 JS setInterval）。
+/// v0.7.30 诊断：把自动备份守护线程的每次动作追加到 `vault/auto_backup_guard.log`
+/// （>64KB 自动截断，只留最近一次启动部分）。GUI 子系统下 stderr 可能不可见，
+/// 落盘日志才能从外部确认线程真的在跑。
+fn auto_guard_log(line: &str) {
+    let p = ops::vault_dir().join("auto_backup_guard.log");
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&p) {
+        if meta.len() > 64 * 1024 {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{now}] {line}");
+    }
+}
+
+/// v0.7.30：AppHandle 由 setup 注入（可选）。守护线程不依赖 setup 是否已执行：
+/// 即使 WebView 创建失败/滞后，自动保存登录态与自动备份也照常运行。
+static AUTO_GUARD_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+fn spawn_auto_backup_guard() {
+    std::thread::spawn(move || {
+        auto_guard_log("guard thread started");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        loop {
+            auto_guard_log("round begin");
+            let cfg_path = ops::vault_dir().join("tools.json");
+            let cfg = std::fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            let auto_backup = cfg
+                .as_ref()
+                .and_then(|v| v.get("autoBackup").and_then(|x| x.as_bool()))
+                .unwrap_or(true);
+            let auto_save_login = cfg
+                .as_ref()
+                .and_then(|v| v.get("autoSaveLogin").and_then(|x| x.as_bool()))
+                .unwrap_or(true);
+
+            let mut saved_login = false;
+            let mut backed_up = false;
+            let mut backup_uid = String::new();
+            auto_guard_log(&format!("cfg auto_backup={auto_backup} auto_save_login={auto_save_login} cfg_exists={}", cfg_path.exists()));
+            if auto_save_login {
+                let r = ops::sync_current_snapshot(&ops::vault_dir());
+                auto_guard_log(&format!("sync_current_snapshot -> {r}"));
+                if r {
+                    saved_login = true;
+                    eprintln!("[snapshot] 自动保存登录态：已用当前登录态刷新快照");
+                }
+            }
+            if auto_backup {
+                match ops::auto_backup_if_changed(&ops::vault_dir()) {
+                    Ok(Some(m)) => {
+                        backed_up = true;
+                        backup_uid = m.uid.clone();
+                        auto_guard_log(&format!("auto_backup -> Some uid={} files={}", m.uid, m.file_count));
+                        eprintln!("[backup] 自动备份完成：{}（{} 文件）", m.uid, m.file_count);
+                    }
+                    Ok(None) => { auto_guard_log("auto_backup -> None (无变化)"); }
+                    Err(e) => {
+                        auto_guard_log(&format!("auto_backup -> Err {e}"));
+                        eprintln!("[backup] 自动备份失败：{e}");
+                    }
+                }
+            }
+            if saved_login || backed_up {
+                if let Some(app) = AUTO_GUARD_APP.get() {
+                    use tauri::Emitter;
+                    let er = app.emit(
+                        "auto-backup-result",
+                        &json!({
+                            "saved_login": saved_login,
+                            "backed_up": backed_up,
+                            "uid": backup_uid,
+                        }),
+                    );
+                    auto_guard_log(&format!("emit auto-backup-result -> {}", er.is_ok()));
+                } else {
+                    auto_guard_log("emit skipped (setup 尚未完成，无 AppHandle)");
+                }
+            }
+            auto_guard_log("round end, sleep 300s");
+            std::thread::sleep(std::time::Duration::from_secs(5 * 60));
+        }
+    });
 }
 
 /// v0.7.3：续期守护的后台线程。读 tools 配置（autoRenew=true 时启动），

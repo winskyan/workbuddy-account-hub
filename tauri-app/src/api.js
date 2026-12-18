@@ -386,8 +386,11 @@ function toolsCfg() {
   try {
     const c = JSON.parse(localStorage.getItem(TOOLS_KEY)) || {};
     if (typeof c.migrateSessions !== 'boolean') c.migrateSessions = true;  // 默认开
+    // v0.7.30：自动备份 / 自动保存登录态，默认都开（与 Rust 守护线程的缺省一致）
+    if (typeof c.autoBackup !== 'boolean') c.autoBackup = true;
+    if (typeof c.autoSaveLogin !== 'boolean') c.autoSaveLogin = true;
     return c;
-  } catch (e) { return { migrateSessions: true }; }
+  } catch (e) { return { migrateSessions: true, autoBackup: true, autoSaveLogin: true }; }
 }
 function saveToolsCfg(patch) {
   const c = Object.assign(toolsCfg(), patch);
@@ -415,6 +418,26 @@ function renderToolsPanel() {
       `<option value="${escapeHtml(a.key || a.uid)}">${escapeHtml(acctLabel(a))}${a.form === 'enterprise' ? '（企业）' : ''}</option>`).join('');
     if (cur) el.value = cur;
   }
+  // v0.7.30：自动备份 / 自动保存登录态状态
+  const abS = $('ab-state');
+  if (abS) abS.textContent = c.autoBackup
+    ? (c.autoSaveLogin ? '已开启（每 5 分钟检查，有变化才备份；登录态变化立即保存）' : '已开启（每 5 分钟检查，有变化才备份）')
+    : (c.autoSaveLogin ? '自动备份关 / 登录态仍自动保存' : '已关闭');
+  const abBtn = $('ab-btn');
+  if (abBtn) abBtn.textContent = c.autoBackup ? '关闭自动备份' : '开启自动备份';
+}
+
+// v0.7.30：切换自动备份（同时联动自动保存登录态——用户点一次要么都开、要么都关）
+function toggleAutoBackup() {
+  const c = toolsCfg();
+  const on = !(c.autoBackup && c.autoSaveLogin);
+  saveToolsCfg({ autoBackup: on, autoSaveLogin: on });
+  syncToolsJson();   // 写 vault/tools.json 给 Rust 守护线程读
+  NotifyCenter.push(on
+    ? '自动备份与自动保存登录态已开启：切换前/数据变化时自动生成备份，登录态刷新立即写入快照'
+    : '自动备份与自动保存登录态已关闭（切换账号时的切换前备份不受影响）', on ? 'ok' : 'info');
+  renderToolsPanel();
+  renderMigrateBtn();
 }
 
 function saveWebhook() {
@@ -451,6 +474,16 @@ function toggleAutoRefresh() {
   }
   renderToolsPanel();
   renderMigrateBtn();
+}
+
+// v0.7.30：手动触发「当前账号任务启用、其他账号暂停」（幂等，切号时已自动执行）
+async function activateTasksNow() {
+  const r = await invoke('activate_tasks_now').catch(e => ({ ok: false, error: String(e) }));
+  if (!r || r.ok === false) { toast('启用当前账号任务失败: ' + ((r && r.error) || '未知'), 'err'); return; }
+  if (r.skipped) { toast('未执行：' + (r.reason || '无任务数据')); return; }
+  const msg = `当前账号启用 ${r.activated} 条任务（其他账号暂停 ${r.paused_others} 条、去重 ${r.deduped} 条、绑定工程 ${r.space_bound} 条）`;
+  toast(msg, 'ok');
+  NotifyCenter.push(msg, 'ok');
 }
 
 // 把前端 tools 配置同步到 vault/tools.json（Rust 侧读取的唯一通道）

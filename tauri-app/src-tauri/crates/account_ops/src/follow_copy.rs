@@ -1,4 +1,4 @@
-//! 跨账号「复制跟随」（v0.7.27，v0.7.29 修复任务状态/工程归属/会话标签）
+//! 跨账号「复制跟随」（v0.7.27；v0.7.29 修复任务状态/工程归属/会话标签；v0.7.30 单一工程+任务去重同步）
 //!
 //! 语义（本人明确要求）：复制不是转移——源账号的数据一行不动，目标账号拿到一份
 //! 带新 id 的独立副本，两个号互不影响。复制范围：
@@ -604,6 +604,105 @@ pub fn adopt_foreign_spaces(conn: &Connection, to_uid: &str) -> i64 {
     total
 }
 
+/// 目标侧同名重复任务行：会话标签/复制映射/运行时状态归并到保留行后软删（v0.7.30）。
+fn merge_dup_automation(conn: &Connection, to_uid: &str, dup: &str, keeper: &str, name: &str, now: i64) -> bool {
+    if db_has_table(conn, "sessions") {
+        let _ = conn.execute(
+            "UPDATE sessions SET session_settings = replace(session_settings, ?1, ?2) \
+             WHERE user_id=?3 AND session_settings IS NOT NULL AND instr(session_settings, ?1) > 0",
+            params![dup, keeper, to_uid],
+        );
+    }
+    if db_has_table(conn, "hub_copy_map") {
+        let _ = conn.execute(
+            "UPDATE hub_copy_map SET copy_id=?1 WHERE kind='automation' AND copy_id=?2",
+            params![keeper, dup],
+        );
+    }
+    if db_has_table(conn, "automation_runtime_state") {
+        let _ = conn.execute("DELETE FROM automation_runtime_state WHERE automation_id=?1", [dup]);
+    }
+    let _ = name;
+    conn.execute(
+        "UPDATE automations SET deleted_at=?1 WHERE id=?2 AND deleted_at IS NULL",
+        params![now, dup],
+    )
+    .is_ok()
+}
+
+/// 把源任务的内容字段同步到目标副本（prompt/rrule/cwds/model 等），保证各账号同一任务内容一致。
+fn sync_automation_content(conn: &Connection, keeper: &str, src: &str, content_cols: &[&str]) {
+    if content_cols.is_empty() {
+        return;
+    }
+    let cols: Vec<String> = content_cols.iter().map(|c| c.to_string()).collect();
+    let sel = format!("SELECT {} FROM automations WHERE id=?1", cols.join(", "));
+    let Ok(row) = conn.query_row(&sel, [src], |r| {
+        (0..cols.len())
+            .map(|i| r.get_ref(i).map(|v| v.into()))
+            .collect::<Result<Vec<rusqlite::types::Value>, _>>()
+    }) else {
+        return;
+    };
+    // 只更新有差异的列，避免无谓写盘
+    let cur = format!("SELECT {} FROM automations WHERE id=?1", cols.join(", "));
+    let cur_row: Option<Vec<rusqlite::types::Value>> = conn
+        .query_row(&cur, [keeper], |r| {
+            (0..cols.len())
+                .map(|i| r.get_ref(i).map(|v| v.into()))
+                .collect::<Result<Vec<rusqlite::types::Value>, _>>()
+        })
+        .ok();
+    if let Some(cur) = cur_row {
+        let same = cur.len() == row.len()
+            && cur.iter().zip(row.iter()).all(|(a, b)| {
+                use rusqlite::types::Value;
+                match (a, b) {
+                    (Value::Null, Value::Null) => true,
+                    (Value::Text(x), Value::Text(y)) => x == y,
+                    (Value::Integer(x), Value::Integer(y)) => x == y,
+                    (Value::Real(x), Value::Real(y)) => x == y,
+                    (Value::Integer(x), Value::Real(y)) => (*x as f64) == *y,
+                    (Value::Real(x), Value::Integer(y)) => *x == (*y as f64),
+                    _ => false,
+                }
+            });
+        if same {
+            return;
+        }
+    }
+    let sets = cols
+        .iter()
+        .map(|c| format!("{c}=?"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("UPDATE automations SET {sets} WHERE id=?");
+    let mut all: Vec<rusqlite::types::Value> = row;
+    all.push(rusqlite::types::Value::Text(keeper.to_string()));
+    let _ = conn.execute(&sql, rusqlite::params_from_iter(all.iter()));
+}
+
+/// 把目标账号名下「没有工程 / 指向别人工程」的会话统一归入一个目标自有工程（v0.7.30）。
+/// unified 为复制阶段确定的单一工程；没有则取目标账号第一个活跃工程（仍没有则不动）。
+fn unify_sessions_space(conn: &Connection, to_uid: &str, unified: Option<&str>) -> i64 {
+    if !db_has_table(conn, "sessions") || !db_has_table(conn, "spaces") {
+        return 0;
+    }
+    let target: Option<String> = unified
+        .map(|s| s.to_string())
+        .filter(|s| active_space_exists(conn, to_uid, s))
+        .or_else(|| load_spaces(conn, Some(to_uid)).first().map(|s| s.id.clone()));
+    let Some(t) = target else { return 0 };
+    conn.execute(
+        "UPDATE sessions SET space_id=?1 WHERE user_id=?2 AND ( \
+            space_id IS NULL OR space_id = '' OR space_id = '-1' \
+            OR NOT EXISTS (SELECT 1 FROM spaces sp WHERE sp.id = sessions.space_id AND sp.user_id = ?2) \
+         )",
+        params![t, to_uid],
+    )
+    .unwrap_or(0) as i64
+}
+
 /// 找到某会话 id 对应的所有正文文件（跨 projects 子目录扫描，避免编码规则猜测）。
 fn session_files(wb_home: &Path, sid: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -701,66 +800,114 @@ pub fn copy_account_data_in_db(
     let has_usage = db_has_table(&conn, "session_usage");
     let has_rt = db_has_table(&conn, "automation_runtime_state");
 
-    // ── 1) 分组：源账号的活跃分组复制到目标（同名+同路径复用，否则新建），建立 old→new 映射 ──
+    // ── 1) 分组：所有复制出的会话/任务统一归入目标账号的「单一工程」（v0.7.30）──
+    // 本人要求：复制的聊天记录要带工程、并且都放在同一个工程里（不再按源分组各克隆一个）。
+    // 目标账号已有匹配（同名/同路径）的活跃工程则复用，其次取目标已有任一活跃工程，
+    // 都没有才克隆源侧「主工程」（被最多源会话引用的工程）作为目标账号的唯一工程。
     let mut space_map: HashMap<String, String> = HashMap::new();
     let mut spaces_copied = 0i64;
     let mut folders_copied = 0usize;
-    if let (true, Some(cols)) = (has_spaces, &space_cols) {
+    let mut unified_space: Option<String> = None;
+    if has_spaces {
         let src_spaces: Vec<SpaceRow> = load_spaces(&conn, Some(from_uid));
-        for sp in src_spaces {
-            let old_id = sp.id.clone();
-            let origin = origin_of(&conn, "space", &old_id);
-            // 1.1) 已记录的副本且仍是目标账号的活跃工程 → 复用（并补回可能缺失的目录行）
-            if already_recorded(&conn, "space", &origin, to_uid) {
-                if let Some(id) = mapped_copy(&conn, "space", &origin, to_uid) {
-                    if active_space_exists(&conn, to_uid, &id) {
-                        space_map.insert(old_id.clone(), id.clone());
-                        folders_copied += ensure_space_folders(&conn, &old_id, &id);
-                        continue;
+        // 主工程：源账号会话引用最多的活跃工程；没有会话引用则取第一个
+        let mut usage: HashMap<String, i64> = HashMap::new();
+        if db_has_table(&conn, "sessions") {
+            if let Ok(mut st) = conn.prepare(
+                "SELECT COALESCE(space_id,''), COUNT(*) FROM sessions WHERE user_id=?1 GROUP BY space_id",
+            ) {
+                if let Ok(it) = st.query_map([from_uid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                    for (k, v) in it.flatten() {
+                        usage.insert(k, v);
                     }
                 }
             }
-            // 1.2) 目标已有「同名 + 同路径」活跃分组 → 复用其 id（路径不同不误复用）
-            if let Some(id) = find_target_space(&conn, to_uid, &sp.name, sp.primary.as_deref(), sp.create.as_deref()) {
-                space_map.insert(old_id.clone(), id.clone());
-                folders_copied += ensure_space_folders(&conn, &old_id, &id);
-                let _ = record_copy(&conn, "space", &origin, &id, from_uid, to_uid);
-                continue;
-            }
-            // 1.3) 新建独立副本
-            let new_sid = new_id();
-            match clone_row(&conn, "spaces", cols, &old_id, &[
-                ("id", rusqlite::types::Value::Text(new_sid.clone())),
-                ("user_id", rusqlite::types::Value::Text(to_uid.to_string())),
-            ]) {
-                Ok(_) => {
-                    record_copy(&conn, "space", &origin, &new_sid, from_uid, to_uid)?;
-                    folders_copied += ensure_space_folders(&conn, &old_id, &new_sid);
-                    space_map.insert(old_id, new_sid);
-                    spaces_copied += 1;
-                }
-                Err(e) => {
-                    // 分组复制失败不致命（正文/会话更重要）
-                    let _ = e;
-                }
-            }
         }
-        // 云端库目录关联（在 space_map 完整后再做，library_space_id 才能映射）
-        for (old_id, new_id) in &space_map {
-            folders_copied += ensure_space_library_folders(&conn, old_id, new_id, &space_map);
+        let primary: Option<SpaceRow> = src_spaces
+            .iter()
+            .max_by_key(|s| usage.get(&s.id).copied().unwrap_or(0))
+            .cloned();
+        if let Some(primary) = primary {
+            // 1.1) 目标已有同名同路径（或同路径）的活跃工程 → 复用
+            let mut unified: Option<String> = find_target_space(
+                &conn,
+                to_uid,
+                &primary.name,
+                primary.primary.as_deref(),
+                primary.create.as_deref(),
+            );
+            if unified.is_none() {
+                // 同路径但不同名也复用（都指向同一工作目录，本就是同一个工程）
+                let wp = non_empty(primary.primary.as_deref());
+                let wc = non_empty(primary.create.as_deref());
+                if wp.is_some() || wc.is_some() {
+                    for s in load_spaces(&conn, Some(to_uid)) {
+                        let hp = non_empty(s.primary.as_deref());
+                        let hc = non_empty(s.create.as_deref());
+                        let hit = (wp.is_some() && (hp == wp || hc == wp))
+                            || (wc.is_some() && (hc == wc || hp == wc));
+                        if hit {
+                            unified = Some(s.id);
+                            break;
+                        }
+                    }
+                }
+            }
+            if unified.is_none() {
+                // 目标已有任意活跃工程 → 取第一个（单一工程）
+                unified = load_spaces(&conn, Some(to_uid)).first().map(|s| s.id.clone());
+            }
+            if unified.is_none() {
+                // 目标还没有任何工程 → 克隆主工程给目标账号
+                if let Some(cols) = &space_cols {
+                    let new_sid = new_id();
+                    if clone_row(
+                        &conn,
+                        "spaces",
+                        cols,
+                        &primary.id,
+                        &[
+                            ("id", rusqlite::types::Value::Text(new_sid.clone())),
+                            ("user_id", rusqlite::types::Value::Text(to_uid.to_string())),
+                        ],
+                    )
+                    .is_ok()
+                    {
+                        let origin = origin_of(&conn, "space", &primary.id);
+                        let _ = record_copy(&conn, "space", &origin, &new_sid, from_uid, to_uid);
+                        spaces_copied += 1;
+                        unified = Some(new_sid);
+                    }
+                }
+            }
+            if let Some(u) = unified {
+                folders_copied += ensure_space_folders(&conn, &primary.id, &u);
+                // 所有源分组 → 同一个目标工程
+                for sp in &src_spaces {
+                    space_map.insert(sp.id.clone(), u.clone());
+                }
+                for (old_id, new_id) in &space_map {
+                    folders_copied += ensure_space_library_folders(&conn, old_id, new_id, &space_map);
+                }
+                unified_space = Some(u);
+            }
         }
     }
 
-    // ── 2) 定时任务：源账号任务复制到目标（按源侧同名最优行、owner=目标、保留 ACTIVE 状态）──
+    // ── 2) 定时任务：每账号每类各一份、内容与源保持同步（v0.7.30）──
+    // 源侧同名多行只取最优一行；目标侧已有映射/同名行则复用并合并同名重复，同时把
+    // prompt/rrule/cwds 等内容字段同步为源的最新版本（保证各账号同一任务内容一致）。
     let mut automations_copied = 0i64;
     let mut automations_skipped = 0i64;
     let mut automations_updated = 0i64;
+    let mut automations_deduped = 0i64;
     // 源任务 id → 目标副本 id；源任务名 → 目标副本 id（供会话标签回写用）
     let mut automation_map: HashMap<String, String> = HashMap::new();
     let mut automation_name_map: HashMap<String, String> = HashMap::new();
     if let Some(cols) = &auto_cols {
         let names: Vec<String> = {
-            let mut st = conn.prepare("SELECT DISTINCT COALESCE(name,'') FROM automations WHERE owner_user_id=?1 AND deleted_at IS NULL")
+            let mut st = conn
+                .prepare("SELECT DISTINCT COALESCE(name,'') FROM automations WHERE owner_user_id=?1 AND deleted_at IS NULL")
                 .map_err(|e| format!("读取源任务失败: {e}"))?;
             st.query_map([from_uid], |r| r.get::<_, String>(0))
                 .map(|it| it.filter_map(|x| x.ok()).collect())
@@ -770,95 +917,181 @@ pub fn copy_account_data_in_db(
         let has_nr_col = cols.iter().any(|c| c == "next_run_at");
         let has_space_col = cols.iter().any(|c| c == "space_id");
         let has_upd_col = cols.iter().any(|c| c == "updated_at");
+        let has_crt_col = cols.iter().any(|c| c == "created_at");
+        // 内容字段：复用/新建时都从源同步（任务内容各账号保持一致）
+        let content_cols: Vec<&str> = [
+            "prompt",
+            "rrule",
+            "cwds",
+            "model_id",
+            "schedule_type",
+            "scheduled_at",
+            "valid_from",
+            "valid_until",
+            "model_is_thinking",
+            "skills_json",
+            "permission_mode",
+            "owner_status",
+            "owner_source",
+            "expert_id",
+            "expert_marketplace",
+            "connector_ids_json",
+            "push_to_wechat",
+            "push_to_wecom_bot",
+            "wecom_bot_source",
+            "context_window",
+            "reasoning_effort",
+            "workspace_scope",
+            "plugin_ids_json",
+        ]
+        .into_iter()
+        .filter(|c| cols.iter().any(|x| x == c))
+        .collect();
+
         for name in names {
             let Some(src_id) = pick_best_automation(&conn, from_uid, &name, cols) else { continue };
             let origin = origin_of(&conn, "automation", &src_id);
-            // 源任务状态（缺列时按「应启用」处理为空）
             let src_status: Option<String> = if has_status_col {
-                conn.query_row("SELECT status FROM automations WHERE id=?1", [&src_id], |r| r.get::<_, Option<String>>(0)).ok().flatten()
-            } else { None };
+                conn.query_row("SELECT status FROM automations WHERE id=?1", [&src_id], |r| r.get::<_, Option<String>>(0))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             let src_nr: Option<i64> = if has_nr_col {
-                conn.query_row("SELECT next_run_at FROM automations WHERE id=?1", [&src_id], |r| r.get::<_, Option<i64>>(0)).ok().flatten()
-            } else { None };
+                conn.query_row("SELECT next_run_at FROM automations WHERE id=?1", [&src_id], |r| r.get::<_, Option<i64>>(0))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             let src_active = src_status.as_deref().map(|s| s.eq_ignore_ascii_case("ACTIVE")).unwrap_or(false);
 
-            // 2.1) 目标已持有该 origin 的副本 → 同步状态（只升不降）+ 补 engineering 归属
-            let existing_copy = mapped_copy(&conn, "automation", &origin, to_uid)
-                .filter(|id| automation_exists(&conn, id));
-            if let Some(new_id) = existing_copy {
+            // 2.0) 目标侧该 name 的所有有效行（排除源账号自己）
+            let mut target_rows: Vec<(String, bool, i64, i64, bool)> = Vec::new();
+            {
+                // 列存在性自适应：旧 fixture / 旧客户端可能没有 status / updated_at / created_at / space_id
+                let sel_status = if has_status_col { "COALESCE(status,'')" } else { "''" };
+                let sel_upd = if has_upd_col { "COALESCE(updated_at,0)" } else { "0" };
+                let sel_crt = if has_crt_col { "COALESCE(created_at,0)" } else { "0" };
+                let sel_sp = if has_space_col { "space_id" } else { "NULL" };
+                let sel = format!(
+                    "SELECT id, {sel_status}, {sel_upd}, {sel_crt}, {sel_sp} \
+                     FROM automations WHERE owner_user_id=?1 AND COALESCE(name,'')=?2 AND deleted_at IS NULL"
+                );
+                if let Ok(mut st) = conn.prepare(&sel) {
+                    if let Ok(it) = st.query_map(params![to_uid, name], |r| {
+                        let upd: Option<i64> = r.get(2).ok().flatten();
+                        let crt: Option<i64> = r.get(3).ok().flatten();
+                        let sp: Option<String> = r.get(4).ok().flatten();
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            upd.unwrap_or(0),
+                            crt.unwrap_or(0),
+                            sp,
+                        ))
+                    }) {
+                        for (id, status, upd, crt, sp) in it.flatten() {
+                            let space_ok = has_space_col
+                                && sp.as_deref().map(|s| !s.is_empty() && active_space_exists(&conn, to_uid, s)).unwrap_or(false);
+                            target_rows.push((id, status.eq_ignore_ascii_case("ACTIVE"), upd, crt, space_ok));
+                        }
+                    }
+                }
+            }
+            let mapped = mapped_copy(&conn, "automation", &origin, to_uid).filter(|id| automation_exists(&conn, id));
+            // 选出 keeper：映射命中优先，其次 有工程 > ACTIVE > 最近更新 > 最早创建
+            let keeper_id: Option<String> = if let Some(m) = &mapped {
+                if target_rows.iter().any(|r| &r.0 == m) { Some(m.clone()) } else { Some(m.clone()) }
+            } else {
+                target_rows
+                    .iter()
+                    .min_by_key(|(id, active, upd, crt, space_ok)| {
+                        (if *space_ok { 0 } else { 1 }, if *active { 0 } else { 1 }, -*upd, *crt, id.clone())
+                    })
+                    .map(|r| r.0.clone())
+            };
+
+            if let Some(keeper) = keeper_id {
+                // 2.1) 合并目标侧其余同名行（软删 + 改写会话标签/映射），保证每账号每类只有一份
+                for (id, ..) in &target_rows {
+                    if id == &keeper {
+                        continue;
+                    }
+                    if merge_dup_automation(&conn, to_uid, id, &keeper, &name, now_ms()) {
+                        automations_deduped += 1;
+                    }
+                }
+                // 2.2) 内容同步：prompt/rrule/cwds/model 等以源最新版本为准
+                sync_automation_content(&conn, &keeper, &src_id, &content_cols);
+                // 2.3) 状态：源 ACTIVE → 副本只升不降（保留 v0.7.29 行为；切换后由
+                //      activate_account_automations 统一按「当前账号」启用/暂停）
                 if src_active {
                     let cur_status: Option<String> = conn
-                        .query_row("SELECT status FROM automations WHERE id=?1", [&new_id], |r| r.get::<_, Option<String>>(0))
+                        .query_row("SELECT status FROM automations WHERE id=?1", [&keeper], |r| r.get::<_, Option<String>>(0))
                         .ok()
                         .flatten();
                     if cur_status.as_deref().map(|s| !s.eq_ignore_ascii_case("ACTIVE")).unwrap_or(true) {
-                        // 注意：SQLite 里 `?` 的位置参数编号会接在已用过的最大编号后，
-                        // 混用 `?1`/`?2` 与裸 `?` 会把 id 绑错（v0.7.29 首版实测踩到），这里统一编号。
                         let ok = if has_upd_col {
                             conn.execute(
-                                "UPDATE automations SET status='ACTIVE', \
-                                 next_run_at=COALESCE(next_run_at, ?1), updated_at=?2 WHERE id=?3",
-                                params![src_nr, now_ms(), new_id],
+                                "UPDATE automations SET status='ACTIVE', next_run_at=COALESCE(next_run_at, ?1), updated_at=?2 WHERE id=?3",
+                                params![src_nr, now_ms(), keeper],
+                            )
+                        } else if has_nr_col {
+                            conn.execute(
+                                "UPDATE automations SET status='ACTIVE', next_run_at=COALESCE(next_run_at, ?1) WHERE id=?2",
+                                params![src_nr, keeper],
                             )
                         } else {
-                            conn.execute(
-                                "UPDATE automations SET status='ACTIVE', \
-                                 next_run_at=COALESCE(next_run_at, ?1) WHERE id=?2",
-                                params![src_nr, new_id],
-                            )
+                            conn.execute("UPDATE automations SET status='ACTIVE' WHERE id=?1", params![keeper])
                         };
                         if ok.is_ok() {
                             automations_updated += 1;
                         }
-                    } else {
-                        // 已是 ACTIVE 但 next_run_at 为空 → 补上，否则客户端不排期
-                        if has_nr_col && src_nr.is_some() {
-                            let _ = conn.execute(
-                                "UPDATE automations SET next_run_at=COALESCE(next_run_at, ?1) WHERE id=?2",
-                                params![src_nr, new_id],
-                            );
-                        }
+                    } else if has_nr_col && src_nr.is_some() {
+                        let _ = conn.execute(
+                            "UPDATE automations SET next_run_at=COALESCE(next_run_at, ?1) WHERE id=?2",
+                            params![src_nr, keeper],
+                        );
                     }
                 }
                 if has_space_col {
-                    backfill_automation_space(&conn, &new_id, to_uid);
+                    if let Some(u) = &unified_space {
+                        let _ = conn.execute("UPDATE automations SET space_id=?1 WHERE id=?2", params![u, keeper]);
+                    } else {
+                        backfill_automation_space(&conn, &keeper, to_uid);
+                    }
                 }
-                automation_map.insert(src_id.clone(), new_id.clone());
-                automation_name_map.entry(name.clone()).or_insert(new_id);
+                if mapped.as_deref() != Some(keeper.as_str()) || !already_recorded(&conn, "automation", &origin, to_uid) {
+                    let _ = record_copy(&conn, "automation", &origin, &keeper, from_uid, to_uid);
+                }
+                automation_map.insert(src_id.clone(), keeper.clone());
+                automation_name_map.entry(name.clone()).or_insert(keeper);
                 automations_skipped += 1;
                 continue;
             }
 
-            // 2.2) 目标已存在同名任务（其他来源或手工新建）→ 复用为副本，不重复造
-            let dup_same_name: Option<String> = conn
-                .query_row(
-                    "SELECT id FROM automations WHERE owner_user_id=?1 AND COALESCE(name,'')=?2 AND deleted_at IS NULL \
-                     ORDER BY CASE COALESCE(status,'') WHEN 'ACTIVE' THEN 0 ELSE 1 END, COALESCE(updated_at,0) DESC LIMIT 1",
-                    params![to_uid, name],
-                    |r| r.get(0),
-                )
-                .ok();
-            if let Some(disp) = dup_same_name {
-                if has_space_col {
-                    backfill_automation_space(&conn, &disp, to_uid);
-                }
-                let _ = record_copy(&conn, "automation", &origin, &disp, from_uid, to_uid);
-                automation_map.insert(src_id.clone(), disp.clone());
-                automation_name_map.entry(name.clone()).or_insert(disp);
-                automations_skipped += 1;
-                continue;
-            }
-
-            // 2.3) 新建副本（整行克隆：status/next_run_at/rrule/… 原样），再回填 space_id
+            // 2.4) 目标没有该任务 → 新建副本（整行克隆：内容/状态原样），再回填工程归属
             let new_aid = new_id();
-            clone_row(&conn, "automations", cols, &src_id, &[
-                ("id", rusqlite::types::Value::Text(new_aid.clone())),
-                ("owner_user_id", rusqlite::types::Value::Text(to_uid.to_string())),
-            ])?;
+            clone_row(
+                &conn,
+                "automations",
+                cols,
+                &src_id,
+                &[
+                    ("id", rusqlite::types::Value::Text(new_aid.clone())),
+                    ("owner_user_id", rusqlite::types::Value::Text(to_uid.to_string())),
+                ],
+            )?;
             if has_space_col {
-                backfill_automation_space(&conn, &new_aid, to_uid);
+                if let Some(u) = &unified_space {
+                    let _ = conn.execute("UPDATE automations SET space_id=?1 WHERE id=?2", params![u, new_aid]);
+                } else {
+                    backfill_automation_space(&conn, &new_aid, to_uid);
+                }
             }
-            // 源为 ACTIVE 但 next_run_at 为空（例如历史脏数据）→ 置为当前时间，让调度器尽快接管
+            // 源为 ACTIVE 但 next_run_at 为空（历史脏数据）→ 记当前时间，调度器尽快接管
             if src_active && has_nr_col && src_nr.is_none() {
                 let _ = conn.execute(
                     "UPDATE automations SET next_run_at=?1 WHERE id=?2 AND next_run_at IS NULL",
@@ -870,7 +1103,10 @@ pub fn copy_account_data_in_db(
                 if let Ok(rt_cols) = table_columns(&conn, "automation_runtime_state") {
                     let rt_row: Option<Vec<rusqlite::types::Value>> = conn
                         .query_row(
-                            &format!("SELECT {} FROM automation_runtime_state WHERE automation_id=?1 LIMIT 1", rt_cols.join(", ")),
+                            &format!(
+                                "SELECT {} FROM automation_runtime_state WHERE automation_id=?1 LIMIT 1",
+                                rt_cols.join(", ")
+                            ),
                             [&src_id],
                             |r| (0..rt_cols.len()).map(|i| r.get_ref(i).map(|v| v.into())).collect(),
                         )
@@ -883,7 +1119,11 @@ pub fn copy_account_data_in_db(
                             vals[p] = rusqlite::types::Value::Integer(0);
                         }
                         let ph = vec!["?"; rt_cols.len()].join(", ");
-                        let sql = format!("INSERT OR REPLACE INTO automation_runtime_state ({}) VALUES ({})", rt_cols.join(", "), ph);
+                        let sql = format!(
+                            "INSERT OR REPLACE INTO automation_runtime_state ({}) VALUES ({})",
+                            rt_cols.join(", "),
+                            ph
+                        );
                         let _ = conn.execute(&sql, rusqlite::params_from_iter(vals.iter()));
                     }
                 }
@@ -922,7 +1162,10 @@ pub fn copy_account_data_in_db(
             ("id", rusqlite::types::Value::Text(new_sid.clone())),
             ("user_id", rusqlite::types::Value::Text(to_uid.to_string())),
         ];
-        if let Some(old_sp) = &old_space {
+        // 所有复制出的会话统一归入目标账号的同一个工程（unified）；源无工程时交由尾部归位
+        if let Some(u) = &unified_space {
+            overrides.push(("space_id", rusqlite::types::Value::Text(u.clone())));
+        } else if let Some(old_sp) = &old_space {
             if let Some(new_sp) = space_map.get(old_sp) {
                 overrides.push(("space_id", rusqlite::types::Value::Text(new_sp.clone())));
             }
@@ -982,8 +1225,8 @@ pub fn copy_account_data_in_db(
         }
     }
 
-    // ── 4) 归位：目标账号名下仍指向别人工程的会话 → 重定向到目标自己的同路径工程 ──
-    let adopted_sessions = adopt_foreign_spaces(&conn, to_uid);
+    // ── 4) 归位：目标账号名下没有工程/指向别人工程的会话 → 全部归入同一个目标工程 ──
+    let adopted_sessions = unify_sessions_space(&conn, to_uid, unified_space.as_deref());
 
     Ok(json!({
         "ok": true,
@@ -995,6 +1238,8 @@ pub fn copy_account_data_in_db(
         "automations": automations_copied,
         "automations_updated": automations_updated,
         "skipped_automations": automations_skipped,
+        "automations_deduped": automations_deduped,
+        "unified_space": unified_space,
         "settings_rewritten": settings_rewritten,
         "adopted_sessions": adopted_sessions,
         "backup": backup.to_string_lossy(),

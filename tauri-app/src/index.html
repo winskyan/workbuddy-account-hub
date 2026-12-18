@@ -641,7 +641,8 @@
       <button class="mini secondary" style="justify-content:center;" onclick="openBackups()" title="查看历史备份">历史</button>
     </div>
     <div style="margin:0 6px 12px;display:flex;gap:8px;">
-      <button class="mini secondary" style="flex:1;justify-content:center;" onclick="backupAll()"><svg class="ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l6 3v6l-6 3-6-3V5l6-3z"/><path d="M2 5l6 3 6-3M8 8v6"/></svg> 备份所有账号</button>
+      <button class="mini secondary" style="flex:1;justify-content:center;" onclick="backupCurrent()" title="立即为当前登录账号新建一份历史备份（可回溯的时间点）并刷新切换源"><svg class="ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M5 7l3 3 3-3M3 13h10"/></svg> 备份当前</button>
+      <button class="mini secondary" style="flex:1;justify-content:center;" onclick="backupAll()" title="备份所有已登记账号：当前账号全新备份，其余归档其保存的快照"><svg class="ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l6 3v6l-6 3-6-3V5l6-3z"/><path d="M2 5l6 3 6-3M8 8v6"/></svg> 备份所有账号</button>
     </div>
 
     <h3>本地数据目录</h3>
@@ -979,25 +980,29 @@
         </div>
       </div>
       <div class="panel">
-        <h2>备份维护 <span class="tag">v0.7.7 瘦身</span></h2>
+        <h2>备份维护 <span class="tag">v0.7.30 自动备份</span></h2>
         <div class="kv" style="font-size:11px;line-height:1.7;">
+          <div class="item"><span class="k">自动备份</span><span class="v" id="ab-state">—</span></div>
           <div class="item"><span class="k">策略</span><span class="v">每账号保留最近 5 份；备份库裁掉 automation_runs（占 db 93%，可再生）</span></div>
           <div class="item"><span class="k">现状</span><span class="v" id="bk-size">—</span></div>
         </div>
-        <div style="display:flex;gap:8px;margin-top:8px;">
-          <button class="mini" onclick="slimBackups()">立即瘦身</button>
-          <span class="empty" style="font-size:11px;">删除超过 5 份的历史备份 + 裁剪 db 日志表</span>
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+          <button class="mini" id="ab-btn" onclick="toggleAutoBackup()">关闭自动备份</button>
+          <button class="mini secondary" onclick="backupCurrent()">备份当前</button>
+          <button class="mini secondary" onclick="slimBackups()">立即瘦身</button>
         </div>
+        <span class="empty" style="font-size:11px;">自动备份每 5 分钟检查一次：登录态刷新立即写入快照（自动保存登录态），数据有变化才新建一份历史备份；「立即瘦身」删除超过 5 份的历史备份 + 裁剪 db 日志表</span>
       </div>
       <div class="panel">
         <h2>切换语义 <span class="tag">复制跟随默认开启</span></h2>
         <div class="kv" style="font-size:11px;line-height:1.7;">
-          <div class="item"><span class="k">跟随 = 复制（默认开）</span><span class="v">切换时把源账号的<b>会话 + 完整正文（含工具调用）+ 分组 + 定时任务</b>复制一份给目标账号（新 id）。<b>源账号一行不动，两号互不影响</b>；来回切换自动去重，不会越滚越多。</span></div>
-          <div class="item"><span class="k">定时任务</span><span class="v">每个账号各留一份相同任务、owner 归自己——<b>切到谁谁执行</b>，其他账号的任务不执行。</span></div>
-          <div class="item"><span class="k">关闭后</span><span class="v">只换登录态——各账号会话/任务留在自己名下（官方客户端原生语义）。</span></div>
+          <div class="item"><span class="k">跟随 = 复制（默认开）</span><span class="v">切换时把源账号的<b>会话 + 完整正文（含工具调用）+ 分组 + 定时任务</b>复制一份给目标账号（新 id）。<b>源账号一行不动，两号互不影响</b>；复制的会话<b>全部归到目标账号的同一个工程里</b>（同路径/同名工程优先复用，否则用目标账号第一个工程）；来回切换自动去重，不会越滚越多。</span></div>
+          <div class="item"><span class="k">定时任务</span><span class="v">每个账号每类任务<b>只保留一份</b>（同名重复自动合并，内容以最新为准、与源账号一致，覆盖闲鱼/公众号/100/102）；<b>切到哪个账号就启用哪个账号的那份任务（ACTIVE）</b>，其他账号的任务全部暂停（PAUSED 且清空下次运行时间）。</span></div>
+          <div class="item"><span class="k">关闭后</span><span class="v">只换登录态——各账号会话/任务留在自己名下（官方客户端原生语义）；切号后仍会按当前账号启用任务。</span></div>
         </div>
         <div style="display:flex;gap:8px;margin-top:8px;align-items:center;">
           <button class="mini" id="ms-btn" onclick="toggleMigrateSessions()">读取中…</button>
+          <button class="mini secondary" onclick="activateTasksNow()" title="立即按当前账号去重并启用定时任务，其他账号任务暂停">立即启用当前账号任务</button>
           <span class="empty" style="font-size:11px;">复制前自动备份 workbuddy.db；可在备份维护页回滚</span>
         </div>
       </div>

@@ -455,3 +455,88 @@ fn session_settings_automation_id_is_rewritten_to_target_copy() {
     assert!(raw.contains(&format!("{new_aid}:123:0")), "subRunId 前缀也应同步改写: {raw}");
     let _ = std::fs::remove_dir_all(&env.dir);
 }
+
+// ================= v0.7.30 回归测试：单一工程 + 任务内容同步去重 =================
+
+#[test]
+fn copied_sessions_all_land_in_single_target_space() {
+    // 源账号有多个工程（sp-A / sp-A2），目标账号已有自己的工程 sp-B；
+    // 复制后所有副本会话（含目标原先指向源工程的外来会话）都应归到目标唯一工程 sp-B。
+    let env = setup_rich("unify-space");
+    env.conn
+        .execute_batch(&format!(
+            "INSERT INTO spaces (id,name,user_id,primary_folder_path,create_folder_path,deleted_at,status,last_activity_at) VALUES
+                ('sp-A2','AI-Team-2','{A}','E:/AI-Team-2','C:/wb/spaces/a2',-1,'active',400);
+             INSERT INTO sessions (id,cwd,user_id,title,status,created_at,space_id,is_background_automation,session_settings) VALUES
+                ('s-other','E:/AI-Team','{A}','第二工程会话','completed',40,'sp-A2',0,NULL);"
+        ))
+        .unwrap();
+    let r = copy_account_data_in_db(&env.db, &env.home, A, B).unwrap();
+    assert_eq!(r["unified_space"].as_str(), Some("sp-B"), "目标账号唯一工程应为已有工程 sp-B");
+
+    // 目标账号所有会话的 space_id 必须是 sp-B（没有 NULL、没有指向源工程）
+    let not_unified: i64 = count(
+        &env.conn,
+        "SELECT COUNT(*) FROM sessions WHERE user_id=?1 AND COALESCE(space_id,'')<>'sp-B'",
+        &[&B],
+    );
+    assert_eq!(not_unified, 0, "所有会话必须归到同一个工程 sp-B");
+    let total_b: i64 = count(&env.conn, "SELECT COUNT(*) FROM sessions WHERE user_id=?1", &[&B]);
+    assert!(total_b >= 4, "B 应有自己的 + 3 条复制会话，实际 {total_b}");
+    // 源会话仍指向各自源工程，未被改动
+    let src_other: Option<String> = env
+        .conn
+        .query_row("SELECT space_id FROM sessions WHERE id='s-other'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(src_other.as_deref(), Some("sp-A2"));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn duplicate_target_automations_are_collapsed_and_content_synced() {
+    let env = setup_rich("auto-dedup");
+    // 目标账号已有两份同名「任务1」（历史旧副本：一份旧 prompt、一份新 prompt），
+    // 源侧最新「任务1」prompt 为 'p1-latest'、rrule 已更新。
+    env.conn
+        .execute(
+            "UPDATE automations SET prompt='p1-latest', rrule='FREQ=DAILY;BYHOUR=9', updated_at=999 WHERE id='a1-active'",
+            [],
+        )
+        .unwrap();
+    env.conn
+        .execute_batch(&format!(
+            "INSERT INTO automations (id,name,prompt,status,owner_user_id,deleted_at,space_id,cwds,rrule,next_run_at,updated_at) VALUES
+                ('b-old-1','任务1','p1-old','PAUSED','{B}',NULL,NULL,'[\"E:/AI-Team\"]','FREQ=WEEKLY;BYHOUR=10',NULL,10),
+                ('b-old-2','任务1','p1-old2','PAUSED','{B}',NULL,'sp-B','[\"E:/AI-Team\"]','FREQ=WEEKLY;BYHOUR=10',NULL,20);"
+        ))
+        .unwrap();
+
+    let r = copy_account_data_in_db(&env.db, &env.home, A, B).unwrap();
+    assert!(r["automations_deduped"].as_i64().unwrap_or(0) >= 1, "同名重复任务应被合并");
+
+    // B 名下「任务1」只剩一条有效行（保留有工程的 b-old-2），且 prompt/rrule 已同步到源最新
+    let n: i64 = count(
+        &env.conn,
+        "SELECT COUNT(*) FROM automations WHERE owner_user_id=?1 AND name='任务1' AND deleted_at IS NULL",
+        &[&B],
+    );
+    assert_eq!(n, 1, "同名任务每账号只保留一份");
+    let row: (String, String, String) = env
+        .conn
+        .query_row(
+            "SELECT id, prompt, rrule FROM automations WHERE owner_user_id=?1 AND name='任务1' AND deleted_at IS NULL",
+            [B],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row.0, "b-old-2", "应保留有工程且最近更新的那份");
+    assert_eq!(row.1, "p1-latest", "任务内容（prompt）应与源最新版一致");
+    assert_eq!(row.2, "FREQ=DAILY;BYHOUR=9", "rrule 也应随源同步");
+    // 被合并的旧行已软删
+    let dup_deleted: Option<i64> = env
+        .conn
+        .query_row("SELECT deleted_at FROM automations WHERE id='b-old-1'", [], |r| r.get(0))
+        .unwrap();
+    assert!(dup_deleted.is_some(), "重复行应软删而不是硬删");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}

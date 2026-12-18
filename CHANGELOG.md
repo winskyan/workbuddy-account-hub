@@ -12,6 +12,27 @@
 
 ---
 
+## v0.7.30（2026-12-18）— 复制跟随归一到单一工程；定时任务每账号一份/切到谁启用谁；备份当前 + 自动备份 + 自动保存登录态
+
+**1. 复制的聊天记录都归到同一个工程**
+- 每次复制选定唯一 `unified_space`（同名同路径复用 → 同路径复用 → 目标第一个活跃工程 → 克隆源主工程），所有复制会话与工程映射都指向它；尾部 `unify_sessions_space` 把该账号名下 NULL/空/指向他人工程的会话也归位。
+
+**2. 定时任务每账号一份、内容一致**
+- 复制时目标侧按 name 归并重复行：保留有工程 > ACTIVE > 最近更新 > 最早创建的那条，软删多余行并改写 `sessions.session_settings`、`hub_copy_map`、`automation_runtime_state`；23 个内容列从源同步到保留行（返回值新增 `automations_deduped`、`unified_space`）。
+
+**3. 切到哪个账号，就启用哪个账号的定时任务**
+- `switch_account_full` 无论是否复制模式都调 `activate_account_automations`：其他账号任务全部 PAUSED + `next_run_at=NULL`；目标账号按 name 去重、按 cwd 回填 `space_id`、全部 ACTIVE 并按 rrule（WEEKLY/DAILY/HOURLY + BYDAY/BYHOUR/BYMINUTE + 多行 EXDATE，本地时区）补齐未来 `next_run_at`。新增命令 `activate_tasks_now` 与前端按钮「立即启用当前账号任务」。
+
+**4. 备份当前 + 自动备份 + 自动保存登录态**
+- 新增「备份当前」命令/按钮（`backup_current`）。
+- 新增守护线程（`main()` 路径启动，不依赖 `setup`，AppHandle 就绪时可 emit `auto-backup-result`）：启动 4 秒首轮，之后每 5 分钟；`autoSaveLogin`（缺省开）在 live auth 与快照字节不同时立即刷新快照；`autoBackup`（缺省开）在数据指纹（auth + db/wal + local_storage）变化时才新建历史备份（5 份滚动），避免无变化刷爆上限；动作写 `vault/auto_backup_guard.log`。`vault/tools.json` 可关。
+
+**5. 本机数据修复（一次性）**：32 条重复任务 → 每类 1 条（8 条全 ACTIVE、含新版闲鱼 13800 字、`space_id=234f5d49`），3 条 NULL 工程会话归位；备份 `workbuddy.db.v0730-cleanup-20261218-224745`。
+
+变更记录：`reviews/changes/20261218-hub-v0730-follow-single-space-task-ownership-backup.md`
+
+---
+
 ## v0.7.29（2026-12-18）— 修复复制跟随后「定时任务全关闭」「任务与会话落到工程外」
 
 v0.7.27 复制引擎在真实 5.13.2 库上暴露三处缺陷（切到 f0b13e51 后 8 条任务全 PAUSED、任务 `space_id=NULL`、后台会话仍指源账号任务 id）：

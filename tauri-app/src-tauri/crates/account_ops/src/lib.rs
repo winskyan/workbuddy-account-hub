@@ -27,6 +27,10 @@ use rusqlite::{Connection, OpenFlags};
 mod follow_copy;
 pub use follow_copy::{adopt_foreign_spaces, copy_account_data_auto, copy_account_data_by_key, copy_account_data_in_db};
 
+// v0.7.30：定时任务按账号归属 —— 每账号每类仅一份、内容一致、切到谁启用谁
+mod tasks;
+pub use tasks::{activate_account_automations, next_run_from_rrule};
+
 // 渲染层会话置顶状态存储在 Electron localStorage（leveldb）里，键名形如
 // `wb:conversation-list:expanded-state:u:<uid>`，值 JSON 含 `{"pinned":true,...}`。
 // 切换账号时需把 `u:<旧uid>` 键复制为 `u:<新uid>`（见 migrate_renderer_pin_state）。
@@ -1401,6 +1405,16 @@ pub fn switch_account_full(
         }
     };
 
+    // ===== v0.7.30：定时任务「每账号一份、内容一致、切到谁启用谁」=====
+    // 无论是否复制模式都执行：目标账号名下的任务去重（同名只留一份）、按 cwd 回填工程、
+    // 全部置 ACTIVE 并按 rrule 补齐未来 next_run_at；其他账号的任务全部 PAUSED 并清空 next_run_at。
+    // 幂等：重复调用不会产生新行；失败仅告警，不阻断切换（登录态已切换）。
+    let tasks_sync = match workbuddy_db_path() {
+        Some(db) => activate_account_automations(&db, &target_uid)
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e })),
+        None => json!({ "ok": true, "skipped": true, "reason": "未找到 workbuddy.db" }),
+    };
+
     // 会话置顶（Pinned）状态迁移：把渲染层 localStorage 里 `u:<旧uid>` 键复制为 `u:<新uid>`。
     // best-effort：失败时仅记录警告，不阻断账号切换（置顶丢失只是体验问题，可手动重新置顶）。
     if let Some(cid) = &cur_uid {
@@ -1468,7 +1482,23 @@ pub fn switch_account_full(
                     m.push_str(&format!("；分组空间已对齐（归属 {a}、合并重名 {mm}、重定向会话 {rr}、任务归位 {aa}）"));
                 }
             }
-            // v0.7.17：把"清掉了几份客户端状态别名"透出来，方便确认防掉登录是否生效
+            // v0.7.30：定时任务启用摘要
+            if tasks_sync.get("skipped").is_none() {
+                if let Some(err) = tasks_sync.get("error").and_then(|x| x.as_str()) {
+                    m.push_str(&format!("（⚠️ 定时任务启用未完成: {err}）"));
+                } else if tasks_sync.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                    let act = tasks_sync.get("activated").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let pa = tasks_sync.get("paused_others").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let dd = tasks_sync.get("deduped").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let sb = tasks_sync.get("space_bound").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let fb = tasks_sync.get("fallback_next_run").and_then(|x| x.as_u64()).unwrap_or(0);
+                    m.push_str(&format!(
+                        "；定时任务已启用 {act} 条（其他账号暂停 {pa} 条、去重 {dd} 条、绑定工程 {sb} 条{})",
+                        if fb > 0 { format!("、{fb} 条按兜底时间触发") } else { String::new() }
+                    ));
+                }
+            }
+            // v0.7.18（保留）：把"清掉了几份客户端状态别名"透出来，方便确认防掉登录是否生效
             if sidecar_removed > 0 {
                 m.push_str(&format!("；已清理 {sidecar_removed} 份旧会话标记（防止客户端误判登录过期）"));
             }
@@ -1683,19 +1713,102 @@ pub fn login_for_account(vault: &Path, a: &AccountInfo) -> Option<wb_api::LoginI
 
 /// 同步当前账号快照（v0.7.10）：当前登录态是唯一真相，快照跟着刷新。
 /// 否则「切走 → 再切回」会写回过期 token，直接掉登录（今天用户踩的就是这个）。
+///
+/// v0.7.30：升级为「自动保存登录态」——快照不存在时也立即建（新登录形态自动入 vault）；
+/// 快照存在时只要 live auth 文件字节有变化（token 轮换、refresh 时间更新）就刷新快照。
 /// 返回 true 表示做了同步。
 pub fn sync_current_snapshot(vault: &Path) -> bool {
     let Some(cur_key) = current_account_key() else { return false };
-    let Some(live) = wb_api::load_login() else { return false };
+    let Some(af) = auth_file() else { return false };
+    let Ok(live_bytes) = std::fs::read(&af) else { return false };
+    if live_bytes.is_empty() { return false; }
     let snap_auth = vault.join(&cur_key).join("snapshot").join("auth.info");
-    // 比对：快照 token 与实况不同才写（避免无谓 IO）
-    if let Some(old) = wb_api::login_from_file(&snap_auth) {
-        if old.token == live.token { return false; }
-    } else if !snap_auth.exists() {
-        return false;   // 没快照目录的账号不自动建，交给用户主动备份
+    let snap_exists = snapshot_exists(vault, &cur_key);
+    if snap_exists {
+        // 字节级比对：live auth 是当前登录态的唯一真相；相同则跳过写盘
+        if let Ok(snap_bytes) = std::fs::read(&snap_auth) {
+            if snap_bytes == live_bytes { return false; }
+        }
     }
     snapshot_current(vault).is_ok()
 }
+
+/// v0.7.30：自动备份——仅当当前账号的登录态 / 本地存储 / 会话库自上次自动备份后确有变化时，
+/// 生成一份新的历史备份（同时刷新 canonical snapshot）。无变化时不写盘，避免把 5 份历史
+/// 上限刷成最近 30 分钟的重复快照。
+/// 返回 Ok(Some(meta)) 表示新建了备份，Ok(None) 表示无变化未备份。
+pub fn auto_backup_if_changed(vault: &Path) -> Result<Option<BackupMeta>, String> {
+    let Some(cur_key) = current_account_key() else { return Ok(None) };
+    let Some(af) = auth_file() else { return Ok(None) };
+    let _ = af;
+    let fp = current_data_fingerprint();
+    let fp_path = vault.join(&cur_key).join(".auto_backup_fp");
+    let prev = std::fs::read_to_string(&fp_path).unwrap_or_default();
+    let need = prev.is_empty() || prev != fp || !snapshot_exists(vault, &cur_key);
+    if !need {
+        return Ok(None);
+    }
+    let m = snapshot_current(vault)?;
+    let _ = std::fs::create_dir_all(vault.join(&cur_key));
+    let _ = std::fs::write(&fp_path, fp.as_bytes());
+    Ok(Some(m))
+}
+
+/// 数据指纹：登录态文件（长度+修改时间）+ workbuddy.db（含 -wal，长度+修改时间）
+/// + local_storage 目录（文件数+总字节+最新修改时间）。纯 std，无额外依赖。
+fn current_data_fingerprint() -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(af) = auth_file() {
+        parts.push(file_stamp(&af));
+    }
+    if let Some(db) = workbuddy_db_path() {
+        parts.push(file_stamp(&db));
+        let wal = PathBuf::from(format!("{}-wal", db.to_string_lossy()));
+        if wal.exists() {
+            parts.push(file_stamp(&wal));
+        }
+    }
+    {
+        let ls = local_storage_dir();
+        let mut n = 0u64;
+        let mut size = 0u64;
+        let mut latest: u128 = 0;
+        fn walk(p: &Path, n: &mut u64, size: &mut u64, latest: &mut u128) {
+            let Ok(rd) = std::fs::read_dir(p) else { return };
+            for e in rd.flatten() {
+                let pp = e.path();
+                let Ok(md) = e.metadata() else { continue };
+                if md.is_dir() {
+                    walk(&pp, n, size, latest);
+                } else {
+                    *n += 1;
+                    *size += md.len();
+                    if let Ok(mt) = md.modified() {
+                        if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
+                            let ns = d.as_nanos();
+                            if ns > *latest { *latest = ns; }
+                        }
+                    }
+                }
+            }
+        }
+        walk(&ls, &mut n, &mut size, &mut latest);
+        parts.push(format!("ls:{n}:{size}:{latest}"));
+    }
+    parts.join("|")
+}
+
+fn file_stamp(p: &Path) -> String {
+    let md = std::fs::metadata(p).ok();
+    let len = md.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mt = md
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{len}:{mt}", p.file_name().and_then(|s| s.to_str()).unwrap_or("?"))
+}
+
 
 pub fn preflight_accounts(vault: &Path) -> Vec<Value> {
     let accs = list_accounts(vault);

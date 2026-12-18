@@ -1102,4 +1102,24 @@ setInterval(() => {
   ensureSnapshot();
 }, 30000);
 
+// v0.7.30：监听 Rust 后台「自动保存登录态 / 自动备份」结果，实时提示。
+// withGlobalTauri=true → window.__TAURI__.event.listen 可用；老后端不 emit 时静默。
+(function bindAutoBackupEvents() {
+  try {
+    const ev = window.__TAURI__ && window.__TAURI__.event;
+    if (!ev || !ev.listen) return;
+    ev.listen('auto-backup-result', (e) => {
+      const p = (e && e.payload) || {};
+      if (p.saved_login) {
+        bootLog('自动保存登录态：已刷新当前账号快照（token 有变化）', 'ok');
+      }
+      if (p.backed_up) {
+        const msg = '自动备份完成：' + ((p.uid || '').slice(0, 8)) + '（数据有变化）';
+        bootLog(msg, 'ok');
+        if (typeof refreshAccounts === 'function') { try { refreshAccounts(); } catch (_) {} }
+      }
+    });
+  } catch (e) { /* 忽略 */ }
+})();
+
 function esc(s){ const d=document.createElement('div'); d.textContent=String(s==null?'':s); return d.innerHTML; }
