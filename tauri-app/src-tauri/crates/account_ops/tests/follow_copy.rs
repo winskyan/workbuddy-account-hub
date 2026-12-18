@@ -46,6 +46,11 @@ fn setup(tag: &str) -> Env {
          );
          CREATE TABLE automation_runtime_state (
             automation_id TEXT PRIMARY KEY, last_run_at INTEGER, running INTEGER
+         );
+         CREATE TABLE hub_copy_map (
+            kind TEXT NOT NULL, origin_id TEXT NOT NULL, copy_id TEXT NOT NULL,
+            from_uid TEXT NOT NULL, to_uid TEXT NOT NULL, created_at INTEGER NOT NULL,
+            PRIMARY KEY (kind, origin_id, to_uid)
          );",
     )
     .unwrap();
@@ -240,5 +245,213 @@ fn spaces_mapped_and_same_uid_is_noop() {
     let noop = copy_account_data_in_db(&env.db, &env.home, A, A).unwrap();
     assert_eq!(noop["noop"].as_bool(), Some(true));
 
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+// ================= v0.7.29 回归测试：任务状态、工程归属、会话标签 =================
+// 真实 5.13.2 库的 schema 比上面 setup() 更宽（automations 有 status/next_run_at/space_id/cwds，
+// 还有 space_folders 表、sessions.session_settings JSON）。以下用「宽表」夹具复现
+// 实测的三个缺陷：任务副本全是 PAUSED、副本工程没有 folder 行、后台会话仍挂源账号任务 id。
+
+struct RichEnv {
+    dir: PathBuf,
+    db: PathBuf,
+    home: PathBuf,
+    conn: Connection,
+}
+
+fn setup_rich(tag: &str) -> RichEnv {
+    let dir = std::env::temp_dir().join(format!("hub-follow-rich-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = dir.join("workbuddy.db");
+    let home = dir.join("wbhome");
+    std::fs::create_dir_all(&home).unwrap();
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE sessions (
+            id TEXT PRIMARY KEY, cwd TEXT, user_id TEXT, title TEXT,
+            status TEXT, created_at INTEGER, space_id TEXT,
+            is_background_automation INTEGER, session_settings TEXT
+         );
+         CREATE TABLE spaces (
+            id TEXT PRIMARY KEY, name TEXT, user_id TEXT,
+            primary_folder_path TEXT, create_folder_path TEXT, deleted_at INTEGER,
+            status TEXT, last_activity_at INTEGER, primary_library_node_id TEXT
+         );
+         CREATE TABLE space_folders (
+            space_id TEXT, path TEXT, sort_order INTEGER, type TEXT, display_name TEXT
+         );
+         CREATE TABLE automations (
+            id TEXT PRIMARY KEY, name TEXT, prompt TEXT, status TEXT,
+            owner_user_id TEXT, deleted_at INTEGER, space_id TEXT, cwds TEXT,
+            rrule TEXT, next_run_at INTEGER, updated_at INTEGER
+         );
+         CREATE TABLE automation_runtime_state (
+            automation_id TEXT PRIMARY KEY, last_run_at INTEGER, running INTEGER
+         );
+         CREATE TABLE hub_copy_map (
+            kind TEXT NOT NULL, origin_id TEXT NOT NULL, copy_id TEXT NOT NULL,
+            from_uid TEXT NOT NULL, to_uid TEXT NOT NULL, created_at INTEGER NOT NULL,
+            PRIMARY KEY (kind, origin_id, to_uid)
+         );",
+    )
+    .unwrap();
+    // 源账号 d060 风格：
+    //  - 工程 sp-A（E:/AI-Team）+ space_folders 一行
+    //  - 任务名「任务1」有 3 条同名历史行：两条 PAUSED 旧行 + 一条 ACTIVE 行（带 next_run_at）
+    //  - 任务名「任务2」只有一条 PAUSED
+    //  - 1 条后台自动化会话，session_settings 里 automationId 指向 ACTIVE 那条
+    // 目标账号 f0b 风格：自己已有一个同路径工程 sp-B（无 space_folders），
+    //  - 1 条「外来」会话指向源账号的 sp-A（切号遗留）
+    let active_a1 = "a1-active";
+    let paused_a1 = "a1-paused";
+    c.execute_batch(&format!(
+        "INSERT INTO spaces (id,name,user_id,primary_folder_path,create_folder_path,deleted_at,status,last_activity_at) VALUES
+            ('sp-A','AI-Team','{A}','E:/AI-Team','C:/wb/spaces/a',-1,'active',500),
+            ('sp-B','AI-Team','{B}','E:/AI-Team','C:/wb/spaces/b',-1,'active',600);
+         INSERT INTO space_folders (space_id,path,sort_order,type,display_name) VALUES
+            ('sp-A','E:/AI-Team',0,'local',NULL);
+         INSERT INTO automations (id,name,prompt,status,owner_user_id,deleted_at,space_id,cwds,rrule,next_run_at,updated_at) VALUES
+            ('{paused_a1}','任务1','p1','PAUSED','{A}',NULL,NULL,'[\"E:/AI-Team\"]','FREQ=WEEKLY;BYHOUR=10',NULL,200),
+            ('{active_a1}','任务1','p1','ACTIVE','{A}',NULL,NULL,'[\"E:/AI-Team\"]','FREQ=WEEKLY;BYHOUR=10',99000,100),
+            ('a1-paused-2','任务1','p1','PAUSED','{A}',NULL,NULL,'[\"E:/AI-Team\"]','FREQ=WEEKLY;BYHOUR=10',NULL,300),
+            ('a2','任务2','p2','PAUSED','{A}',NULL,NULL,'[\"E:/AI-Team\"]','FREQ=DAILY;BYHOUR=7',NULL,100);
+         INSERT INTO sessions (id,cwd,user_id,title,status,created_at,space_id,is_background_automation,session_settings) VALUES
+            ('s-auto','E:/AI-Team','{A}','自动化会话','completed',10,'sp-A',1,
+             '{{\"conversationTags\":{{\"automationId\":\"{active_a1}\",\"subRunId\":\"{active_a1}:123:0\"}}}}'),
+            ('s-plain','E:/AI-Team','{A}','普通会话','completed',20,'sp-A',0,NULL),
+            ('s-foreign','E:/AI-Team','{B}','外来会话','completed',30,'sp-A',0,NULL);"
+    ))
+    .unwrap();
+    RichEnv { dir, db, home, conn: c }
+}
+
+#[test]
+fn automation_copy_picks_active_row_not_paused_duplicate() {
+    let env = setup_rich("auto-active");
+    let r = copy_account_data_in_db(&env.db, &env.home, A, B).unwrap();
+    assert_eq!(r["automations"].as_i64(), Some(2), "两个任务名各复制一份");
+
+    // 目标账号的「任务1」必须是 ACTIVE 且有 next_run_at（旧实现会挑到 PAUSED 旧行）
+    let row: (String, Option<i64>, Option<String>) = env
+        .conn
+        .query_row(
+            "SELECT status, next_run_at, space_id FROM automations WHERE owner_user_id=?1 AND name='任务1'",
+            [B],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row.0, "ACTIVE", "源侧有 ACTIVE 同名行时必须复制 ACTIVE 状态");
+    assert_eq!(row.1, Some(99000), "next_run_at 要随源一起带过来，否则调度器不排它");
+    // 任务 space_id 回填到目标自己的同路径工程 sp-B（不是源 sp-A，也不能是 NULL）
+    assert_eq!(row.2.as_deref(), Some("sp-B"), "任务应归位到目标账号自己的同路径工程");
+
+    // 目标「任务2」保持源状态 PAUSED，不能凭空调成 ACTIVE
+    let st2: String = env
+        .conn
+        .query_row("SELECT status FROM automations WHERE owner_user_id=?1 AND name='任务2'", [B], |r| r.get(0))
+        .unwrap();
+    assert_eq!(st2, "PAUSED");
+
+    // 再切一次（幂等）：不新增副本，且已 ACTIVE 的副本不会被改回 PAUSED
+    let r2 = copy_account_data_in_db(&env.db, &env.home, A, B).unwrap();
+    assert_eq!(r2["automations"].as_i64(), Some(0), "重复复制不应再加任务");
+    let n: i64 = count(&env.conn, "SELECT COUNT(*) FROM automations WHERE owner_user_id=?1 AND name='任务1'", &[&B]);
+    assert_eq!(n, 1, "同名任务在目标侧只应有一份");
+
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn existing_paused_copy_is_reactivated_when_source_is_active() {
+    // 复现本机 f0b13e51 的现状：副本已存在但当初复制成了 PAUSED（源侧旧行被选中）。
+    let env = setup_rich("auto-fixup");
+    // 先手工造一条 B 的 PAUSED 副本并登记映射（模拟旧版本拷贝结果）
+    env.conn
+        .execute_batch(
+            "INSERT INTO automations (id,name,prompt,status,owner_user_id,deleted_at,space_id,cwds,rrule,next_run_at,updated_at) VALUES
+                ('b-copy-1','任务1','p1','PAUSED','uid-bbbb',NULL,NULL,'[\"E:/AI-Team\"]','FREQ=WEEKLY;BYHOUR=10',NULL,50);
+             INSERT INTO hub_copy_map (kind,origin_id,copy_id,from_uid,to_uid,created_at) VALUES
+                ('automation','a1-active','b-copy-1','uid-aaaa','uid-bbbb',1);",
+        )
+        .unwrap();
+    let r = copy_account_data_in_db(&env.db, &env.home, A, B).unwrap();
+    assert_eq!(r["automations"].as_i64(), Some(1), "任务2 仍需新建；任务1 复用已有副本");
+    assert_eq!(r["automations_updated"].as_i64(), Some(1), "已有 PAUSED 副本应按源 ACTIVE 状态升级");
+    let row: (String, Option<i64>, Option<String>) = env
+        .conn
+        .query_row(
+            "SELECT status, next_run_at, space_id FROM automations WHERE id='b-copy-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row.0, "ACTIVE");
+    assert_eq!(row.1, Some(99000));
+    assert_eq!(row.2.as_deref(), Some("sp-B"));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn space_folders_are_copied_for_same_path_reuse() {
+    let env = setup_rich("folders");
+    let r = copy_account_data_in_db(&env.db, &env.home, A, B).unwrap();
+    // sp-A 与 sp-B 同名同路径 → 复用 sp-B，不新建工程
+    assert_eq!(r["spaces"].as_i64(), Some(0), "同名同路径工程应复用，不重复造");
+    let n: i64 = env
+        .conn
+        .query_row("SELECT COUNT(*) FROM space_folders WHERE space_id='sp-B'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1, "目标账号复用的工程必须补上 space_folders 行（否则客户端工程目录路由缺失）");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn foreign_space_sessions_are_adopted_by_targets_own_space() {
+    let env = setup_rich("adopt");
+    let r = copy_account_data_in_db(&env.db, &env.home, A, B).unwrap();
+    assert!(r["adopted_sessions"].as_i64().unwrap_or(0) >= 1, "应把外来会话归位到目标自己的工程");
+    // 旧会话 s-foreign 不再指向源账号的 sp-A
+    let sp: Option<String> = env
+        .conn
+        .query_row("SELECT space_id FROM sessions WHERE id='s-foreign'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sp.as_deref(), Some("sp-B"), "指向别人工程的会话应重定向到目标同路径工程");
+    // 新复制的普通会话也落在目标自己的工程上
+    let new_sp: Option<String> = env
+        .conn
+        .query_row(
+            "SELECT space_id FROM sessions WHERE user_id=?1 AND title='普通会话' AND id <> 's-plain'",
+            [B],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(new_sp.as_deref(), Some("sp-B"));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn session_settings_automation_id_is_rewritten_to_target_copy() {
+    let env = setup_rich("settings");
+    let _ = copy_account_data_in_db(&env.db, &env.home, A, B).unwrap();
+    // 找到目标账号里由 s-auto 复制出的那条后台会话
+    let (sid, settings): (String, Option<String>) = env
+        .conn
+        .query_row(
+            "SELECT id, session_settings FROM sessions WHERE user_id=?1 AND title='自动化会话' AND id <> 's-auto'",
+            [B],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_ne!(sid, "s-auto");
+    let raw = settings.expect("后台会话应保留 session_settings");
+    // 目标账号的「任务1」副本 id
+    let new_aid: String = env
+        .conn
+        .query_row("SELECT id FROM automations WHERE owner_user_id=?1 AND name='任务1'", [B], |r| r.get(0))
+        .unwrap();
+    assert!(raw.contains(&new_aid), "会话标签里的 automationId 应改写为目标账号的副本 id，实际: {raw}");
+    assert!(!raw.contains("a1-active"), "不应再引用源账号任务 id: {raw}");
+    assert!(raw.contains(&format!("{new_aid}:123:0")), "subRunId 前缀也应同步改写: {raw}");
     let _ = std::fs::remove_dir_all(&env.dir);
 }

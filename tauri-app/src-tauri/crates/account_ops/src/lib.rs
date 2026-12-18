@@ -25,7 +25,7 @@ use rusqlite::{Connection, OpenFlags};
 
 // v0.7.27：跨账号「复制跟随」引擎（会话+正文+分组+任务，源不动、幂等去重）
 mod follow_copy;
-pub use follow_copy::{copy_account_data_auto, copy_account_data_by_key, copy_account_data_in_db};
+pub use follow_copy::{adopt_foreign_spaces, copy_account_data_auto, copy_account_data_by_key, copy_account_data_in_db};
 
 // 渲染层会话置顶状态存储在 Electron localStorage（leveldb）里，键名形如
 // `wb:conversation-list:expanded-state:u:<uid>`，值 JSON 含 `{"pinned":true,...}`。
@@ -2149,7 +2149,20 @@ fn spaces_need_repair(db: &Path, uid: &str) -> Result<bool, String> {
             [], |r| r.get(0),
         )
         .unwrap_or(0);
-    if copy_mode > 0 { return Ok(false); }
+    if copy_mode > 0 {
+        // v0.7.29：复制模式不再做全局归属对齐，但若当前账号名下仍有会话指向
+        // 别人账号的工程（切号复制遗留），需要归位，否则这些会话在客户端落到工程外。
+        let foreign: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions s WHERE s.user_id=?1 \
+                   AND s.space_id IS NOT NULL AND s.space_id <> '' AND s.space_id <> '-1' \
+                   AND NOT EXISTS (SELECT 1 FROM spaces sp WHERE sp.id = s.space_id AND sp.user_id = ?1)",
+                [uid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        return Ok(foreign > 0);
+    }
     let mismatched: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM spaces WHERE deleted_at = -1 AND user_id != ?1",
@@ -2262,11 +2275,23 @@ pub fn repair_spaces(db: &Path, uid: &str) -> Result<Value, String> {
         )
         .unwrap_or(0);
 
+    // 4) v0.7.29：复制模式下，把当前账号名下仍指向「别人账号工程」的会话归位到
+    // 自己同路径/同名的工程（客户端工程列表只查 user_id=当前uid，否则会话落到工程外）。
+    // 不碰 spaces/automations 的 owner —— 那会破坏「每账号一份、互不影响」。
+    let adopted = if copy_mode {
+        adopt_foreign_spaces(&conn, uid) as usize
+    } else {
+        0
+    };
+
+    let total_redirected = redirected + adopted;
+
     Ok(json!({
         "ok": true,
         "aligned": aligned,
         "dup_merged": merged,
-        "session_redirected": redirected,
+        "session_redirected": total_redirected,
+        "adopted": adopted,
         "primary_filled": filled,
         "spaces_total": keep.len(),
         "automations_aligned": auto_aligned,

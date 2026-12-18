@@ -12,6 +12,29 @@
 
 ---
 
+## v0.7.29（2026-12-18）— 修复复制跟随后「定时任务全关闭」「任务与会话落到工程外」
+
+v0.7.27 复制引擎在真实 5.13.2 库上暴露三处缺陷（切到 f0b13e51 后 8 条任务全 PAUSED、任务 `space_id=NULL`、后台会话仍指源账号任务 id）：
+
+**1. 任务副本全 PAUSED（根因：选源行取到旧重复行）**
+- 源侧同名任务存在多条历史行，旧实现 `SELECT id … LIMIT 1` 取到 PAUSED 旧行，副本 `status`/`next_run_at` 原样拷贝 → 客户端调度器不排期，界面「关闭」。
+- 现在按 `ACTIVE` > 有 `next_run_at` > 最近更新选源行（排除副本行）；目标已存在的副本按源状态「只升不降」同步（ACTIVE + 补 `next_run_at`）；源 ACTIVE 但 `next_run_at` 为空时置当前时间。
+
+**2. 任务不在工程内（根因：`space_id` 未回填 + 一次性回填门控已过）**
+- 复制后按 `cwds[0]` 回填目标账号自己的同路径工程 `space_id`；客户端 `migration_meta['automation_space_backfilled_v1:<uid>']` 已=1 不会重跑。
+
+**3. 任务/会话在工程外面（根因：副本工程缺 `space_folders`、会话指向别人工程、会话标签未重写）**
+- 分组复用改为「同名 + 同路径」精确匹配，复制/补全 `space_folders` 与 `space_library_folders`；
+- 复制尾部把目标账号名下指向非本人工程的会话归位到自己的同路径工程（`adopt_foreign_spaces`），`repair_spaces`/`spaces_need_repair` 复制模式下也做该检查；
+- 会话 `session_settings.conversationTags.automationId` / `subRunId` 按 automation old→new 映射（无映射按任务名回退）重写。
+
+**4. UI：被吊销账号不再显示可点「切换」**
+- `revoked`/`expired` 状态显示「需重登」徽标，提示在官方客户端重登后回 Hub 点「备份当前」；避免用户反复点一个按设计必被拒绝的按钮。
+
+变更记录：`reviews/changes/20261218-hub-follow-copy-automation-state-and-space-binding.md`
+
+---
+
 ## v0.7.28（2026-12-18）— 修复两处界面数据错误：体验版剩余误显 500、消息下拉被卡片遮挡
 
 **1. 体验版剩余恒显 500（实际已用完）**
