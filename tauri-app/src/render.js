@@ -140,7 +140,7 @@ function toast(msg, type) {
   if (!box) {
     box = document.createElement('div');
     box.id = 'toast-box';
-    box.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:60;display:flex;flex-direction:column;gap:10px;align-items:flex-end;pointer-events:none;';
+    box.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:10000;display:flex;flex-direction:column;gap:10px;align-items:flex-end;pointer-events:none;';
     document.body.appendChild(box);
   }
   const el = document.createElement('div');
