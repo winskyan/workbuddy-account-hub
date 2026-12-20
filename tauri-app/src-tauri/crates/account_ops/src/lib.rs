@@ -594,8 +594,11 @@ pub fn list_accounts(vault: &Path) -> Vec<AccountInfo> {
     // 用户主动删除/隐藏的账号不再出现。v0.6.27 修正：只按账号键判断——
     // 之前还会把纯 uid 一并比对，等于删除企业版会连带隐藏同账号的个人版，
     // 与「删除针对具体形态」的语义矛盾。
+    // v0.7.32 兜底：当前登录账号永远不能被隐藏过滤掉。历史事故中当前号被误写进
+    // ignored 表后，侧栏只剩「已登记账号」、当前账号整行消失且无从点选恢复。
+    // 即便 ignore 文件残留，当前号也必须可见（并被标 current=true）。
     let ignored = ignored_uids();
-    order.retain(|k| !ignored.contains(k));
+    order.retain(|k| !ignored.contains(k) || cur_key.as_deref() == Some(k.as_str()));
 
     order
         .into_iter()
@@ -2165,6 +2168,35 @@ fn save_ignored(set: &std::collections::HashSet<String>) -> Result<(), String> {
     std::fs::write(&f, s).map_err(|e| format!("写入忽略表失败: {e}"))
 }
 
+/// v0.7.32：账号快照里的登录态是否仍在有效期内（删除守卫用）。
+///
+/// 背景：删除功能定位是「失效账号清理」，但旧守卫只比 `current_account_key()` 的瞬时值；
+/// 切号瞬间该值会短暂指向目标号，于是把真正当前号的账号误判为「非当前」删掉（本机
+/// 2026-12-20 事故：uid=3d354b9c 的 AT 有效到 2027-01-17，却在切号窗口被删进隐藏表）。
+/// 只要快照 auth.info 里的 token 还没过期，就说明这是一个「活号」，一律不允许删除。
+///
+/// 有效期取 `auth.expiresAt`（epoch-ms，5.12+ 明文），空/缺失时回退 JWT `exp`；
+/// 快照不存在、字段缺失或已明确过期时返回 false（这类才是可清理的失效账号）。
+fn snapshot_token_alive(vault: &Path, uid: &str) -> bool {
+    let p = vault.join(uid).join("snapshot").join("auth.info");
+    let Ok(s) = std::fs::read_to_string(&p) else { return false; };
+    let Ok(v) = serde_json::from_str::<Value>(&s) else { return false; };
+    let Some(auth) = v.get("auth") else { return false; };
+    let now = now_ms_i64();
+    if let Some(exp) = auth.get("expiresAt").and_then(|x| x.as_i64()) {
+        if exp > now { return true; }
+        if exp > 0 { return false; } // 有明确过期时间且已过 → 不必再看 JWT
+    }
+    if let Some(tok) = auth.get("accessToken").and_then(|x| x.as_str()) {
+        if let Some(pl) = wb_api::jwt_payload(tok) {
+            if let Some(exp) = pl.get("exp").and_then(|x| x.as_i64()) {
+                return exp * 1000 > now;
+            }
+        }
+    }
+    false
+}
+
 /// 删除一个已保存的账号（失效账号清理）。
 ///
 /// 设计原则是「可后悔」，因为快照里含登录态，误删无法重建：
@@ -2177,9 +2209,28 @@ pub fn delete_account(vault: &Path, uid: &str) -> Result<DeleteResult, String> {
     if uid.trim().is_empty() {
         return Err("uid 为空".into());
     }
-    if current_account_key().as_deref() == Some(uid) {
+    let uid = uid.trim();
+
+    // v0.7.32 三重守卫：切号竞态下 current_account_key() 会短暂指向目标号，
+    // 单靠它一次判定会把真正的当前号误删（2026-12-20 事故根因）。
+    let cur_key = current_account_key().unwrap_or_default();
+    let cur_uid = current_uid().unwrap_or_default();
+    let key_uid = |k: &str| parse_key(k).0.to_string();
+    if uid == cur_key || key_uid(&cur_key) == uid {
         return Err(
-            "这是当前登录账号，不能删除。请先在 WorkBuddy 里切换到其他账号，或先切换 Hub 到别的账号再删".into(),
+            "这是当前登录账号，不能删除。请先在 WorkBuddy 里切换到其他账号，再删".into(),
+        );
+    }
+    if !cur_uid.is_empty() && cur_uid == uid {
+        return Err(
+            "该账号是官方客户端当前登录的身份，不能删除。请先在 WorkBuddy 里切走再删".into(),
+        );
+    }
+    // 关键保险：快照 token 仍有效的「活号」不允许当作失效账号删除。
+    // 这样即使前两道判定在切号窗口漂移，也不会把健康账号移进隐藏表。
+    if snapshot_token_alive(vault, uid) {
+        return Err(
+            "该账号登录态仍在有效期内，不能当作失效账号删除；如确需移除，请先让该账号在官方客户端退出登录".into(),
         );
     }
 

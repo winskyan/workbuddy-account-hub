@@ -12,6 +12,25 @@
 
 ---
 
+## v0.7.32（2026-12-20）— 修复切号竞态导致「当前账号被误删/隐藏」，删除守卫加固
+
+**用户报告：Hub 里「只有已登记账号、没有当前账号」。**
+
+**根因（本机真实取证）**
+- 当前登录号 `3d354b9c` 被写进自己的 `ignored_accounts.json`（19:16:22，正处切号窗口）。
+- 存储与解密链路全正常：`decrypt_debug.log` 19:22 `load_login: OK`、`auto_backup_guard.log` 持续写入、当前号快照 19:22 完好（AT 有效到 2027-01-17）。
+- `delete_account` 守卫只比一次瞬时 `current_account_key()`，切号瞬间该值指向目标号 → 真当前号被误判「非当前」删除；`list_accounts` 又在「确保当前号出现」之后按 ignored 过滤，导致当前号整行消失且无从点选恢复。
+
+**改动**
+- `account_ops` 新增 `snapshot_token_alive()`：快照 token 未过期即判为活号。
+- `delete_account` 改三重守卫：当前 key/uid 比对 + 实时 auth 真实 uid 兜底 + 活号一律拒删。
+- `list_accounts` ignored 过滤放行当前号（即使残留隐藏记录也强制可见并标 current）。
+- 版本 0.7.31 → 0.7.32。
+
+**验证**：编译校验通过；本机 `ignored_accounts.json` 已清空、当前号快照完整性复核通过（详见 `reviews/changes/20261220-hub-v0732-delete-guard-race-fix.md`）。真实 UI 删号报错与切号端到端未在本会话验证。
+
+---
+
 ## v0.7.31（2026-12-20）— 自动续期阈值 7→28 天，真正实现「账号保持约一个月登录态」
 
 **用户报告：四个账号总是自动过期、不能持久保持。**

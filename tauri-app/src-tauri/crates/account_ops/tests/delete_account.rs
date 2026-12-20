@@ -107,6 +107,27 @@ fn deleting_current_account_is_rejected() {
 }
 
 #[test]
+fn deleting_account_with_valid_token_is_rejected() {
+    let _serial = serial();
+    let _guard = IgnoredGuard::new();
+    let tmp = setup_tmp("alive");
+    // v0.7.32：把快照 token 改成「未过期」的活号。删除功能语义是「失效账号清理」，
+    // 活号即使不是当前账号也不允许删 —— 这是切号竞态误删当前号的根因保险。
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 30 * 24 * 3600 * 1000;
+    let af = tmp.join(TEST_UID).join("snapshot").join("auth.info");
+    std::fs::write(&af, format!(
+        r#"{{"auth":{{"accessToken":"x","domain":"www.workbuddy.cn","expiresAt":{future_ms}}},"account":{{"uid":"{TEST_UID}"}}}}"#
+    )).unwrap();
+
+    let err = delete_account(&tmp, TEST_UID).expect_err("未过期的活号应被拒绝删除");
+    assert!(err.contains("有效期内"), "错误信息应说明原因，实际: {err}");
+    assert!(!ignored_uids().contains(TEST_UID), "被拒删的账号不应进入忽略表");
+    assert!(tmp.join(TEST_UID).exists(), "被拒删的账号快照应完好");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn delete_nonexistent_uid_only_hides() {
     let _serial = serial();
     let _guard = IgnoredGuard::new();
