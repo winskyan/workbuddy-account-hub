@@ -247,6 +247,13 @@ async function loadAll() {
     try { renderSidebar(j); bootLog('启动加载：侧边栏已渲染'); }
     catch (e) { bootLog('启动加载：侧边栏渲染失败 ' + e.message, 'err'); }
 
+    // v0.7.33：左下角显示本软件版本（后端编译期注入，永远与 exe 一致）
+    try {
+      const v = await invoke('app_version');
+      const el = $('app-version');
+      if (el && v && v.version) el.textContent = 'WorkBuddy 账户中枢 · v' + v.version;
+    } catch (e) { /* 老后端无此命令时静默保留默认文案 */ }
+
     try { renderAccount(j.login); bootLog('启动加载：账户信息已渲染'); }
     catch (e) { bootLog('启动加载：账户信息渲染失败 ' + e.message, 'err'); }
 

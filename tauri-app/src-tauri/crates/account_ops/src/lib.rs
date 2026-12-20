@@ -2057,6 +2057,38 @@ pub fn record_probe(vault: &Path, key: &str, pf: &Value) {
     save_states(vault, &m);
 }
 
+/// v0.7.33：当前登录账号的状态对账。
+///
+/// 背景：当前账号的登录态由官方客户端实时维护（`load_login()` 能解出 token 即有效），
+/// 但 `account_state.json` 里可能残留它作为「非当前号」被单会话顶掉时的 revoked 记录
+/// （本机事故：当前号 3d354b9c 实时 token 有效到 2027-01-17，状态机却是 18:02 的 revoked），
+/// 于是侧栏健康点显示红点、徽标显示「需重登」。这里在每次 get_all 时把当前号纠正为 ok：
+/// 只要 `login_for_account` 能拿到 token（当前号优先用实时 auth 文件），就说明它在用，
+/// 清除 revoked/failures/needs_review/熔断，让 UI 与真实登录态一致。
+///
+/// 注意：只纠正「当前登录账号」，不动其他账号的真实 revoked —— 那些是单会话顶号结果，
+/// 强行改干净会让 guard_target 放行切到死 token，导致切过去掉登录。
+pub fn reconcile_current_state(vault: &Path, cur_key: &str) -> bool {
+    if cur_key.is_empty() { return false; }
+    let accs = list_accounts(vault);
+    let Some(a) = accs.iter().find(|a| a.key == cur_key) else { return false; };
+    // 当前号：login_for_account 优先读实时 auth 文件；能拿到 token 即视为在用。
+    if login_for_account(vault, a).is_none() { return false; }
+    let mut m = load_states(vault);
+    let e = m.entry(cur_key.to_string()).or_default();
+    let was_bad = e.state != "ok" || e.failures > 0 || e.needs_review || e.pause_until > now_ms();
+    if !was_bad { return false; }
+    e.state = "ok".to_string();
+    e.http_status = Some(200);
+    e.failures = 0;
+    e.last_verified = now_ms();
+    e.last_failure_at = 0;
+    e.pause_until = 0;
+    e.needs_review = false;
+    save_states(vault, &m);
+    true
+}
+
 /// 公开体检入口：供测试与前端"预检单账号"复用。
 pub fn check_target_health(vault: &Path, key: &str) -> Result<(), String> { guard_target(vault, key) }
 

@@ -698,8 +698,10 @@ function showAccountList(accs, cur) {
       if (isCur) return '<span class="cur">当前</span>';
       // v0.7.29：被服务端吊销（401）的账号直接标「需重登」，而不是给一个点了必失败的「切换」按钮。
       // 根因：官方客户端多号互踢会吊销旧 RT，Hub 体检 guard_target 按设计拒绝切换（TARGET_REVOKED）。
+      // v0.7.33：当前账号不适用——它正被官方客户端实时使用（load_login 有效），状态机里的
+      // revoked 是旧号被顶时的残留，不该让当前号显示「需重登」。
       const stk = (window.__accStates || {})[k];
-      if (snapped && stk && (stk.state === 'revoked' || stk.state === 'expired')) {
+      if (!isCur && snapped && stk && (stk.state === 'revoked' || stk.state === 'expired')) {
         return '<span class="mini" style="background:var(--red,#d9534f);color:#fff;padding:3px 9px;border-radius:6px;font-size:10.5px;" title="登录态已被服务端吊销（HTTP ' + (stk.http_status || 401) + '）。请在官方 WorkBuddy 客户端退出并用该账号重新登录，再回 Hub 点「备份当前」覆盖快照后即可切换">需重登</span>';
       }
       if (!snapped) return '<span class="mini" style="background:var(--line);color:var(--muted);padding:3px 9px;border-radius:6px;font-size:10.5px;" title="该账号尚未在 WorkBuddy 中登录保存过登录态，无法直接切换">未登录</span>';
@@ -721,12 +723,15 @@ function showAccountList(accs, cur) {
     div.dataset.uid = k;
     div.title = k;
     // v0.7.2：健康点；v0.7.6：优先用状态机（含熔断/待复核），其次预检缓存
+    // v0.7.33：当前账号强制按「正常」显示——它由官方客户端实时登录（get_all 的 login 有效），
+    // 状态机残留的 revoked 是它作为旧号被单会话顶掉时的过期记录，不该显示成红点。
     const sk = a.key || a.uid;
-    const st = (window.__accStates || {})[sk];
-    const pfState = st ? st.state : (window.__pfMap || {})[(a.uid || '')];
+    const stRaw = (window.__accStates || {})[sk];
+    const st = isCur ? null : stRaw;
+    const pfState = isCur ? 'ok' : (st ? st.state : (window.__pfMap || {})[(a.uid || '')]);
     const stateLabel = { ok: '正常', expiring: '将过期', revoked: '已被服务端吊销', expired: '已本地过期', no_login: '无登录态' };
-    let dotTitle = '';
-    if (st) {
+    let dotTitle = isCur ? '登录态：正常（当前登录账号，官方客户端实时维护）' : '';
+    if (!isCur && st) {
       dotTitle = '登录态：' + (stateLabel[st.state] || st.state);
       if (st.failures) dotTitle += `（连续失败 ${st.failures} 次）`;
       if (st.pause_until && st.pause_until > Date.now()) {
@@ -735,7 +740,7 @@ function showAccountList(accs, cur) {
       if (st.state === 'revoked' || st.state === 'expired') {
         dotTitle += '。需在官方客户端退出该账号并重新登录一次，再点「备份当前」更新快照';
       }
-    } else if (pfState) {
+    } else if (!isCur && pfState) {
       dotTitle = '登录态：' + (stateLabel[pfState] || pfState);
     }
     const paused = st && st.pause_until && st.pause_until > Date.now();

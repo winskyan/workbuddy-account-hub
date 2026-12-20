@@ -170,8 +170,19 @@ async fn get_all() -> Value {
     if let Some(o) = v.as_object_mut() {
         o.insert("current_key".into(), serde_json::to_value(ops::current_account_key()).unwrap_or(Value::Null));
     }
+    // v0.7.33：当前号状态对账——实时 token 有效就纠正状态机里残留的 revoked，
+    // 消除侧栏红点与「需重登」误报（不影响其他账号的真实单会话吊销状态）。
+    if let Some(k) = ops::current_account_key() {
+        ops::reconcile_current_state(&ops::vault_dir(), &k);
+    }
     v
     }).await
+}
+
+/// v0.7.33：返回本软件版本号，供侧栏左下角显示（编译期注入，永远与 exe 一致）。
+#[tauri::command]
+fn app_version() -> Value {
+    json!({ "version": env!("CARGO_PKG_VERSION") })
 }
 
 #[tauri::command]
@@ -1527,6 +1538,7 @@ pub fn run() {
             get_checkin,
             get_memory,
             do_checkin,
+            app_version,
             checkin_all,
             buddy_status,
             buddy_config,
