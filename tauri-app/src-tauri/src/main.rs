@@ -607,7 +607,11 @@ fn write_tools_json(cfg: String) -> Value {
 /// 不再依赖前端 setInterval——WebView 最小化/休眠时 JS 定时器会被节流，Rust 线程不会。
 #[tauri::command]
 fn auto_refresh_sweep(days: Option<i64>) -> Value {
-    let days = days.unwrap_or(7);
+    // v0.7.31：默认阈值 7 → 28 天。官方 AT 寿命 30 天、RT 60 天；
+    // 7 天阈值下守护每 30 分钟扫描都判定「未到期」→ 从不续期，快照只能自然衰减到
+    // 被单会话顶掉。28 天让守护在 AT 进入最后 2 天时续期，把 AT 拉满 30 天、RT 60 天，
+    // 实现「至少一个月保持登录」；仍跳过当前登录账号（客户端自己续）。
+    let days = days.unwrap_or(28);
     let vault = ops::vault_dir();
     let cur = ops::current_account_key();
     let accs = ops::list_accounts(&vault);
@@ -1690,7 +1694,8 @@ fn spawn_renew_guard(app: tauri::AppHandle) {
                 .and_then(|v| v.get("autoRenew").and_then(|x| x.as_bool()))
                 .unwrap_or(false);
             if enabled {
-                let r = auto_refresh_sweep(Some(7));
+                // v0.7.31：阈值 7 → 28 天，与 auto_refresh_sweep 默认值一致。
+                let r = auto_refresh_sweep(Some(28));
                 let refreshed = r.get("refreshed").and_then(|x| x.as_u64()).unwrap_or(0);
                 let failed = r.get("failed").and_then(|x| x.as_u64()).unwrap_or(0);
                 if refreshed > 0 || failed > 0 {

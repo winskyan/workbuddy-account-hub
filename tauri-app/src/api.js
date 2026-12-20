@@ -467,7 +467,7 @@ function toggleAutoRefresh() {
   saveToolsCfg({ autoRenew: on });
   syncToolsJson();   // 写 vault/tools.json 给 Rust 守护线程读
   if (on) {
-    NotifyCenter.push('自动续期守护已开启（后台线程，Hub 关窗不中断）：每 30 分钟扫描，仅续期 7 天内过期且非当前登录的账号', 'ok');
+    NotifyCenter.push('自动续期守护已开启（后台线程，Hub 关窗不中断）：每 30 分钟扫描，续期 28 天内过期且非当前登录的账号（保持约一个月登录态）', 'ok');
     runAutoRefresh(true);   // 立即扫一次给即时反馈
   } else {
     NotifyCenter.push('自动续期守护已关闭', 'info');
@@ -497,7 +497,7 @@ if (typeof bootLog === 'function') bootLog('启动：tools.json 同步已排程'
 setTimeout(() => { try { syncToolsJson(); } catch (e) {} }, 2500);
 
 async function runAutoRefresh(silent) {
-  const r = await invoke('auto_refresh_sweep', { days: 7 }).catch(e => ({ ok: false, error: String(e) }));
+  const r = await invoke('auto_refresh_sweep', { days: 28 }).catch(e => ({ ok: false, error: String(e) }));
   if (!r || r.ok === false) { if (!silent) toast('续期扫描失败: ' + ((r && r.error) || '未知')); return; }
   const msg = `续期扫描：成功 ${r.refreshed} · 失败 ${r.failed} · 跳过 ${r.skipped}`;
   if (!silent) toast(msg, r.failed ? 'err' : 'ok');
