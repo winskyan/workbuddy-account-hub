@@ -4386,3 +4386,90 @@ pub fn export_conversation_history(uid: &str, include_deleted: bool, with_usage:
     serde_json::to_string_pretty(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
 }
 
+
+// ===== v0.7.34：隔离实例启动（多号同时在线，互不顶号）=====
+//
+// 背景（实测取证，非推测）：Hub 的 switch_account 把目标号 token 整份写进
+// 同一个 ~/.workbuddy/auth/workbuddy-desktop.info，客户端 5.12+ 的
+// auth-loss-observer 把「auth.info 被外部替换」判成会话被顶 → 强制登出 +
+// 调 /v2/auth/logout(revokeServerSession:true) 把另一个号 RT 连根吊销。
+// 因此「同一时刻只能一个号在线」是单目录方式的后果，不是服务端硬限制。
+//
+// 本函数给每个账号一个独立的 config dir（WORKBUDDY_CONFIG_DIR），auth.info
+// 随之落到 ~/.workbuddy-N/auth/，彼此不再共享同一个文件，替换事件永不发生。
+// 官方 5.13.2 app.asar 源码已确认：
+//   - resolveDaemonAuthFilePath = <WORKBUDDY_CONFIG_DIR>/auth/<id>.info
+//   - requestSingleInstanceLock 按 Electron userData 隔离 → 不同 USER_DATA_DIR = 不同实例
+//   - WORKBUDDY_INSTANCE_NUMBER 生成独立 app 名 / deeplink scheme
+//
+// 本函数只碰 ~/.workbuddy-N，绝不写默认 ~/.workbuddy，也不改 vault 快照。
+
+/// 由账号 uid 稳定映射到一个实例编号（2-99）。同一 uid 每次得到同一编号，
+/// 保证「账号 ↔ 目录」固定，重开还是那个窗口、那个登录态。
+fn instance_number_for(key: &str) -> u32 {
+    // FNV-1a 32-bit，确定性、无依赖
+    let mut h: u32 = 0x811c9dc5;
+    for b in key.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    2 + (h % 98) // 2..=99
+}
+
+/// 启动一个隔离的 WorkBuddy 实例，登录态来自该账号的 vault 快照。
+/// `vault`: vault 根目录；`key`: 账号键（uid 或 <uid>@<eid>）。
+/// 返回 { ok, instance, config_dir, auth_file, exe, created, seeded }。
+pub fn launch_isolated_instance(vault: &Path, key: &str) -> Result<Value, String> {
+    // 1) 目标账号必须有快照
+    let snap = vault.join(key).join("snapshot").join("auth.info");
+    if !snap.exists() {
+        return Err(format!("账号 {} 没有登录态快照，无法开独立窗口", key));
+    }
+
+    // 2) exe 必须存在（5.12+ 双层架构直启 app.exe）
+    let exe = workbuddy_exe()
+        .ok_or_else(|| "未找到 WorkBuddy-app.exe，无法启动独立窗口".to_string())?;
+
+    // 3) 隔离目录（只新建，不动默认 ~/.workbuddy）
+    let num = instance_number_for(key);
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    let config_dir = Path::new(&home).join(format!(".workbuddy-{}", num));
+    let app_dir = config_dir.join("app");
+    let auth_dir = config_dir.join("auth");
+    let auth_file = auth_dir.join("workbuddy-desktop.info");
+    std::fs::create_dir_all(&app_dir).map_err(|e| format!("创建隔离 app 目录失败: {e}"))?;
+    std::fs::create_dir_all(&auth_dir).map_err(|e| format!("创建隔离 auth 目录失败: {e}"))?;
+
+    // 4) 注入登录态：把 vault 快照复制成隔离目录的 auth.info
+    //    快照本身就是客户端可识别的 auth.info 格式（含 $wbEncrypted 信封），直接复制即可。
+    let created = !auth_file.exists();
+    std::fs::copy(&snap, &auth_file)
+        .map_err(|e| format!("注入登录态失败: {e}"))?;
+
+    // 5) 清理 sidecar（observation / logout-origin / logged-out / tmp），
+    //    否则客户端会把它们当成「会话被替换」的证据而弹登录过期。
+    let removed = clean_auth_sidecars(Some(&auth_dir), key);
+
+    // 6) 用隔离环境变量启动。Command::env 只影响子进程，不污染 Hub 自身。
+    let mut c = Command::new(&exe);
+    c.env("WORKBUDDY_CONFIG_DIR", &config_dir)
+        .env("WORKBUDDY_USER_DATA_DIR", &app_dir)
+        .env("WORKBUDDY_INSTANCE_NUMBER", num.to_string());
+    #[cfg(windows)]
+    c.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    c.spawn().map_err(|e| format!("启动隔离实例失败: {e}"))?;
+
+    Ok(json!({
+        "ok": true,
+        "instance": num,
+        "key": key,
+        "config_dir": config_dir.to_string_lossy(),
+        "auth_file": auth_file.to_string_lossy(),
+        "exe": exe.to_string_lossy(),
+        "created": created,
+        "sidecars_removed": removed,
+        "note": "独立窗口已启动；登录态来自该账号快照，不影响默认实例与其他账号"
+    }))
+}

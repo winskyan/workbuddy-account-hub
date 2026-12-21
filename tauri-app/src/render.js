@@ -708,8 +708,13 @@ function showAccountList(accs, cur) {
       return `<button class="mini" ${isSwitching ? 'disabled style="opacity:.5;cursor:default;"' : ''} onclick="event.stopPropagation();switchTo('${k}')">${isSwitching ? '切换中…' : '切换'}</button>`;
     })();
     const meta = getMeta(a.uid);
-    // 行内只留一个「⋯」，把星标/标签/删除收进浮动菜单：
-    // 4 个按钮并排在 262px 侧栏里会把昵称和 UID 全挤成省略号（见 v0.6.23 修复）。
+    // v0.7.34：独立窗口按钮——用该账号开一个隔离实例，多号同时在线互不顶号。
+    // 只对有快照的账号显示；它不写默认 auth.info、不重启当前窗口（与「切换」本质不同）。
+    const isoBtn = snapped
+      ? `<button class="mini secondary" style="font-size:11px;padding:2px 5px;" title="用此账号开独立窗口（多号同时在线，不顶其他号）" onclick="event.stopPropagation();launchIsolatedWindow('${k}')">独立窗口</button>`
+      : '';
+    // 行内只留「独立窗口 + ⋯」，把星标/标签/删除收进浮动菜单：
+    // 过多按钮并排在 262px 侧栏里会把昵称和 UID 全挤成省略号（见 v0.6.23 修复）。
     const moreBtn = `<button class="mini" title="更多操作" onclick="event.stopPropagation();openAccMenu(event,'${k}')">⋯</button>`;
     // 星标状态不能在行内用按钮表达了，改成名字前的小星号，信息不丢
     const starMark = meta.star ? '<span style="color:var(--amber);margin-right:3px;">★</span>' : '';
@@ -751,7 +756,7 @@ function showAccountList(accs, cur) {
       <div class="dot">${initial}${healthDot}</div>
       <div class="info"><div class="n"${tagTip}>${starMark}${escapeHtml(a.nickname ? acctLabel(a) : '(无昵称)')}${formBadge}</div><div class="s">${subTxt}</div></div>
       ${badge}
-      <div class="acc-actions">${moreBtn}</div>`;
+      <div class="acc-actions">${isoBtn}${moreBtn}</div>`;
     div.onclick = () => selectAccount(a, accs);
     return div;
   };

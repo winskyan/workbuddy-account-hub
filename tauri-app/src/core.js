@@ -578,9 +578,28 @@ async function restartWB() {
   catch (e) { toast('重启失败: ' + e); }
 }
 
+// v0.7.34：为该账号开一个隔离的独立 WorkBuddy 窗口（多号同时在线，互不顶号）。
+// 与 switchTo 完全不同：不写默认 auth.info、不重启当前窗口，只新建 ~/.workbuddy-N 并启动。
+async function launchIsolatedWindow(uid) {
+  toast('正在为 ' + shortUid(uid) + ' 打开独立窗口…');
+  try {
+    const r = await invoke('launch_isolated', { uid });
+    if (r && r.ok) {
+      toast('已打开独立窗口 · 实例 ' + r.instance + '（' + shortUid(uid) + '）', 'ok');
+      NotifyCenter.push('独立窗口已启动：' + shortUid(uid) + ' · 目录 ~/.workbuddy-' + r.instance +
+        '。此窗口登录态独立，不影响默认窗口与其他账号。', 'ok');
+    } else {
+      toast('打开失败: ' + (r && r.error ? r.error : '未知错误'));
+    }
+  } catch (e) {
+    toast('打开独立窗口失败: ' + e);
+    NotifyCenter.push('打开独立窗口失败：' + e, 'err');
+  }
+}
+
 // 暴露给 inline onclick（安全：未定义的函数跳过，不影响其余，更不阻断 bootBootstrap）
 (function expose(){
-  const names = ['addModel','editModel','buildDailyReport','delModel','testModel','testCurrentForm','saveModel','closeModelModal','restartWB','loadAll','loadQuota','doCheckin','openReport','closeReport','copyReport','ensureSnapshot','backupAll','backupCurrent','saveCurrentLogin','switchTo','openBackups','renderBackups','openBackupDetail','closeBackups','closeBackupDetail','loadBuddy','buddyDepart','buddyClaim','buddyDepartAll','buddyClaimAll','buddyDepartFor','buddyClaimFor','refreshBuddyAll','doCheckinAll','loadQuotaAll','qaCheckinFor','toggleAllKeys','refreshAll','uhRefresh','uhExportJson','uhExportCsv','loadMemoryAll','qaToggleRank','exportQuotaMd','applyQuotaAllFilters','toggleStar','openTagInput','saveWebhook','testWebhook','toggleAutoRefresh','toggleAutoBackup','activateTasksNow','runAutoRefresh','doCopySessions','toggleGateway','copyGatewayUrl','loadGrowthTasks','claimGrowthTask','repairSpaces','toggleMigrateSessions'];
+  const names = ['addModel','editModel','buildDailyReport','delModel','testModel','testCurrentForm','saveModel','closeModelModal','restartWB','loadAll','loadQuota','doCheckin','openReport','closeReport','copyReport','ensureSnapshot','backupAll','backupCurrent','saveCurrentLogin','switchTo','launchIsolatedWindow','openBackups','renderBackups','openBackupDetail','closeBackups','closeBackupDetail','loadBuddy','buddyDepart','buddyClaim','buddyDepartAll','buddyClaimAll','buddyDepartFor','buddyClaimFor','refreshBuddyAll','doCheckinAll','loadQuotaAll','qaCheckinFor','toggleAllKeys','refreshAll','uhRefresh','uhExportJson','uhExportCsv','loadMemoryAll','qaToggleRank','exportQuotaMd','applyQuotaAllFilters','toggleStar','openTagInput','saveWebhook','testWebhook','toggleAutoRefresh','toggleAutoBackup','activateTasksNow','runAutoRefresh','doCopySessions','toggleGateway','copyGatewayUrl','loadGrowthTasks','claimGrowthTask','repairSpaces','toggleMigrateSessions'];
   for (const n of names) {
     try {
       const fn = eval(n);

@@ -1469,6 +1469,17 @@ fn restart_workbuddy() -> Result<(), String> {
     ops::launch_workbuddy()
 }
 
+/// v0.7.34：为该账号启动一个隔离实例（独立 config dir / auth），实现多号同时在线互不顶号。
+/// 与 switch_account 完全独立：不写默认 ~/.workbuddy，不动 vault 快照，只新建 ~/.workbuddy-N。
+#[tauri::command]
+fn launch_isolated(uid: String) -> Result<Value, String> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ops::launch_isolated_instance(&ops::vault_dir(), &uid)
+    }))
+    .map_err(|e| format!("启动独立窗口时发生内部错误（Hub 未退出）：{}", panic_payload_msg(&*e)))?;
+    r
+}
+
 // 历史备份：list_backups() 返回全部账号的历史备份；list_backups(uid) 只返回某账号。
 #[tauri::command]
 fn list_backups(uid: Option<String>) -> Value {
@@ -1558,6 +1569,7 @@ pub fn run() {
             backup_current,
             activate_tasks_now,
             switch_account,
+            launch_isolated,
             restart_workbuddy,
             list_backups,
             backup_detail,
